@@ -14,17 +14,13 @@ The paper evaluates ARGO on 11 datasets across three modalities. Tabular data ar
 
 The governance state combines global statistics, operation-specific signals, decision history, and changes over time. An adaptive gate weights operation-specific signals before the high-level policy selects an action. The low-level selectors rank candidates for **Remove**, **Relabel**, **Repair**, or **Augment**. The available operations depend on the task.
 
-The [three-stage training procedure](argo/governance/trainer.py) follows Section 4 of the paper.
+[Training](argo/governance/trainer.py) proceeds in three stages.
 
-| Stage | Training procedure | Experimental setting |
-| --- | --- | --- |
-| I. Warm-up | Identify high-confidence clean examples and introduce controlled corruptions to construct supervision for the selectors. | 6 epochs |
-| II. Selector refinement with fixed scheduling | Freeze and bypass the high-level policy and adaptive gate. Invoke operations in round-robin order and update only the active selector. | 3 rounds per operation |
-| III. End-to-end hierarchical optimization | Jointly optimize the adaptive gate, the high-level policy using proximal policy optimization (PPO), and the invoked selectors. | At most 100 governance decisions |
+1. **Warm-up.** Train the selectors on examples constructed by introducing controlled errors into high-confidence clean data.
+2. **Selector refinement.** Freeze the high-level policy and gate, cycle through the operations, and update the active selector using downstream feedback.
+3. **Joint optimization.** Train the policy, gate, and selectors together so that operation choices and sample-level decisions adapt to one another.
 
-Each action processes at most 4% of the training data. In this implementation, each [selection head](argo/selectors/neural_selector.py) uses two hidden layers of 64 and 32 units, respectively, each followed by a ReLU activation. Relabeling and repair also use correction heads.
-
-To reduce repeated evaluation and retraining costs, ARGO combines [proxy-based performance estimation](argo/governance/proxy_reward/) with [differential training](argo/models/downstream_model.py). The proxy estimates post-operation validation performance and its uncertainty. Differential training updates the downstream model primarily from examples affected by the operation. The paper also studies optional human feedback. The commands below use automated governance.
+ARGO combines [proxy estimates of validation performance](argo/governance/proxy_reward/) with [differential training](argo/models/downstream_model.py) to reduce the cost of repeated evaluation and retraining. The paper also studies optional human feedback.
 
 ## Experimental scope
 
@@ -71,17 +67,18 @@ For CIFAR-100, supply the Python distribution and the corresponding split and no
 
 ## Running an experiment
 
-Use [run_argo.py](run_argo.py) for all three modalities. The following example runs the full procedure on Movie. Replace `data/movie` with your prepared dataset directory.
+Use [run_argo.py](run_argo.py) for all three modalities. The Movie example sets a **5% per-operation budget**. Each operation can process up to 5% of the current training set. Replace `data/movie` with your prepared dataset directory.
 
 ```bash
 python run_argo.py \
   --dataset movie --data-root data/movie \
-  --seed 61 --warmup-epochs 6 --budget-ratio 0.04 \
-  --stage2-steps-per-action 3 --stage3-steps 100 \
+  --seed 61 --budget-ratio 0.05 \
   --device cpu --output-root outputs
 ```
 
 The [dataset registry](argo/data/paper_registry.py) accepts `movie`, `animal`, `eeg`, `titanic`, `tax`, `iranian_churn`, `smart_factory`, `cifar100`, `agnews`, and `trec` for these runs. To change tasks, replace `--dataset` and `--data-root` together. For injected noise, set `--noise-rate` to the prepared percentage (`10`, `20`, `30`, `40`, or `50`). For example, `--noise-rate 30` selects a 30% noise setting. This argument does not inject additional errors into Movie.
+
+Use the general runner above for the 5% budget. The specialized tabular script enforces a lower budget limit.
 
 The general runner uses a 128/64-unit MLP for both cleaning and final evaluation on tabular data. Two convenience scripts configure the same three-stage procedure for specific experimental settings.
 
