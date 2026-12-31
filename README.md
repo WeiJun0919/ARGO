@@ -1,69 +1,112 @@
 # ARGO
 
-ARGO learns how to clean training data for tabular and text classification. A policy chooses a cleaning operation, and a neural selector chooses which examples to act on. This repository contains the core training pipeline and data preparation scripts. Datasets, trained checkpoints, and experiment outputs are excluded.
+**Learning to clean training data for tabular and text classification**
 
-## Setup
+[Method](#method) · [Installation](#installation) · [Data preparation](#data-preparation) · [Experiments](#experiments) · [Evaluation](#evaluation)
 
-Run these commands from the repository root on Linux or macOS.
+ARGO learns two complementary decisions during data cleaning. A policy selects a cleaning operation, and an operation-specific neural selector identifies the training examples to which it applies. The downstream classifier provides feedback on the effect of these decisions.
+
+This repository contains the core ARGO implementation and experiment scripts. Datasets, pretrained weights, and experiment outputs are not included.
+
+## Method
+
+The [training procedure](argo/governance/trainer.py) consists of three stages.
+
+| Stage | Objective | Procedure |
+| --- | --- | --- |
+| I. Initialization | Obtain an initial selection policy for each operation | Warm up the selectors using ED2/ILDE estimates or low-loss examples. |
+| II. Selector refinement | Improve individual selectors under a fixed operation schedule | Freeze the PPO policy and cycle through each available operation three times by default. |
+| III. Joint optimization | Learn which operations to apply and which examples to select | Update the PPO policy and the invoked selectors for up to 100 steps by default. |
+
+Each [selection head](argo/selectors/neural_selector.py) maps four input features to a scalar logit through two hidden layers of 64 and 32 units, respectively, each followed by a ReLU activation. The [downstream classifier](argo/models/downstream_model.py) is trained separately. Its architecture depends on the task and experiment configuration.
+
+## Installation
+
+Run the following commands in a POSIX shell. The [dependency file](requirements-paper-repro.txt) pins PyTorch 2.4.0, NumPy 1.26.4, pandas 2.2.2, and scikit-learn 1.5.1.
 
 ```bash
+git clone https://github.com/WeiJun0919/ARGO.git
+cd ARGO
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements-paper-repro.txt
 python run_argo.py --help
 ```
 
-## Configure the data
+## Data preparation
 
-Use `--data-root` for a single dataset or `--path-manifest` for a JSON file that maps dataset names to local directories. Some built-in paths point to the original research server. Supply your own paths when running elsewhere.
+Obtain the datasets independently. The commands below assume that local data reside under `data/`. Pass `--data-root` to override the original server paths for a single dataset. For multiple datasets, use `--path-manifest paths.json` with a JSON object mapping dataset identifiers to local directories.
 
-For example, save the following as `paths.json` and replace the paths with your dataset directories.
+### Tabular data
 
-```json
-{
-  "movie": "/data/movie",
-  "agnews": "/data/agnews"
-}
-```
+The [tabular runner](run_tabular_noise_reward.py) supports Movie (`movie`), Tax (`tax`), Iranian Churn (`iranian_churn`), and Smart Factory (`smart_factory`). Movie contains real-world errors. The other three experiments use injected noise.
 
-Check dataset availability before training.
+- For Movie and Tax, supply existing splits that follow the [dataset loader](argo/data/paper_registry.py). The preparation script does not generate these datasets.
+- For Iranian Churn and Smart Factory, use [prepare_tabular_data.py](prepare_tabular_data.py). Run `python prepare_tabular_data.py --help` for the required source paths and split options.
 
-```bash
-python run_argo.py --audit-data --path-manifest paths.json
-```
+### Text data
 
-For raw data preparation, see `python prepare_text_data.py --help` for AG News and TREC, or `python prepare_tabular_data.py --help` for Iranian Churn and Smart Factory. Check that the requested seed and noise level match your prepared splits.
+[prepare_text_data.py](prepare_text_data.py) prepares AG News and TREC together. It requires both datasets even when the subsequent experiment uses only one.
 
-## Run an experiment
-
-The examples below assume that the required data is available through `paths.json`. Choose one entry point per run.
-
-| Entry point | Purpose |
+| Input | Expected format |
 | --- | --- |
-| `run_argo.py` | Run the full three-stage pipeline with configurable training and evaluation settings. |
-| `run_tabular_noise_reward.py` | Use noise reduction in the reward and validation-based early stopping for Movie, Tax, Iranian Churn, or Smart Factory. |
-| `run_text_argo_low_loss.py` | Initialize text selectors using examples with low classification loss. |
-
-### Tabular classification
+| AG News training file | CSV with a header containing `text` and zero-based `label` columns |
+| AG News test file | Headerless CSV with one-based class labels, titles, and descriptions, in that order |
+| TREC directory | `train_clean.csv`, `validation_clean.csv`, and `test_clean.csv` |
 
 ```bash
-python run_tabular_noise_reward.py --dataset movie --path-manifest paths.json --seed 61 --device cpu --output-root outputs/movie
+python prepare_text_data.py \
+  --ag-train data/raw/agnews/train.csv \
+  --ag-test data/raw/agnews/test.csv \
+  --trec-root data/raw/trec \
+  --output-root data/prepared/seed_61 \
+  --seed 61 --noise-rate 30
 ```
 
-Movie uses real-world noise. For synthetic noise, use `--noise-rate` with a supported percentage such as `30`. The tabular runner defaults to a 32/16-unit MLP during cleaning and a fresh 128/64-unit MLP for final evaluation.
+The script reserves a stratified 20% of the AG News training examples for validation. For each dataset, the loader expects `noise_30/train_noisy.csv`, `validation_clean.csv`, and `test_clean.csv` under the prepared dataset directory. Use a separate output directory for each seed.
 
-### Text classification
+## Experiments
+
+[run_argo.py](run_argo.py) is the general entry point. The following commands specify two task-specific configurations. Use matching preparation and training seeds for synthetic noise experiments.
+
+### Movie
 
 ```bash
-python run_text_argo_low_loss.py --dataset agnews --path-manifest paths.json --seed 61 --noise-rate 30 --output-root outputs/agnews
+python run_tabular_noise_reward.py \
+  --dataset movie --data-root data/movie \
+  --seed 61 --device cpu \
+  --output-root outputs/movie_seed61
 ```
 
-Use `--validation-only` with the main or text runner to skip test scoring. Inspect `summary.json` in the run directory for metrics, configuration, and stage logs.
+This configuration estimates noisy examples with ED2/ILDE, incorporates noise reduction into the reward, and enables validation-based early stopping. Use a new or empty output directory for each run. The noise-rate argument does not inject additional errors into Movie.
 
-## How training works
+| Default setting | General tabular entry point | Tabular noise-reward entry point |
+| --- | --- | --- |
+| MLP hidden widths during cleaning | 128, 64 | 32, 16 |
+| MLP hidden widths at final evaluation | 128, 64 | 128, 64 |
+| Per-operation budget | 4% | 4% |
+| Stage III step limit | 100 | 100 |
 
-1. **Warm up the selectors.** Initialize the selection heads from detector results or low-loss examples. Each selection head has two hidden layers of 64 and 32 units, each followed by ReLU.
-2. **Refine the selectors.** Freeze the PPO policy and cycle through the available cleaning operations. The default is three rounds.
-3. **Train jointly.** Update the PPO policy and the selectors invoked by its actions. The default budget is 100 steps.
+### AG News
 
-The three stages are coordinated in [trainer.py](argo/governance/trainer.py). See [selectors](argo/selectors/) for sample selection and correction, [rl](argo/rl/) for the environment and PPO agent, [models](argo/models/) for downstream models and state encoding, and [data](argo/data/) for dataset loading and preprocessing.
+```bash
+python run_text_argo_low_loss.py \
+  --dataset agnews --data-root data/prepared/seed_61/agnews \
+  --seed 61 --noise-rate 30 \
+  --output-root outputs/text
+```
+
+The [text runner](run_text_argo_low_loss.py) initializes selectors with low-loss examples. To run TREC with the same preparation settings, change the dataset identifier to `trec` and the data root to `data/prepared/seed_61/trec`.
+
+## Evaluation
+
+Select checkpoints using validation performance. For development runs, append `--validation-only` to the general or text command to skip test scoring. Evaluate on the held-out test set after fixing the configuration.
+
+The runner writes results under `<output-root>/<dataset>/noise_<rate>/seed_<seed>/`. For the AG News example, the directory is `outputs/text/agnews/noise_30/seed_61/`.
+
+| File | Contents |
+| --- | --- |
+| `run_config.json` | Run arguments and model configuration |
+| `summary.json` | Stage summaries, timing, validation metrics, and test accuracy when evaluated |
+
+Distinguish `best_validation_accuracy` during cleaning from `final_validation_accuracy` after final training. Report `test_accuracy` for the held-out evaluation. For comparisons across runs, record the Git revision, data split, noise rate, random seeds, and downstream model widths.
