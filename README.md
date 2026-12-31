@@ -78,7 +78,7 @@ python run_argo.py \
 
 The [dataset registry](argo/data/paper_registry.py) accepts `movie`, `animal`, `eeg`, `titanic`, `tax`, `iranian_churn`, `smart_factory`, `cifar100`, `agnews`, and `trec` for these runs. To change tasks, replace `--dataset` and `--data-root` together. For injected noise, set `--noise-rate` to the prepared percentage (`10`, `20`, `30`, `40`, or `50`). For example, `--noise-rate 30` selects a 30% noise setting. This argument does not inject additional errors into Movie.
 
-Use the general runner above for the 5% budget. The specialized tabular script enforces a lower budget limit.
+Both runners default to a 5% per-operation budget. The tabular noise-reward script accepts values in `(0, 0.05]`.
 
 The general runner uses a 128/64-unit MLP for both cleaning and final evaluation on tabular data. Two convenience scripts configure the same three-stage procedure for specific experimental settings.
 

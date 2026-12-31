@@ -192,7 +192,7 @@ class NeuralSelectorBase(BaseSelector):
         self._relabel_head = None
         self._last_correction_batch = None
         # The paper budget is an upper bound.  A selector may abstain when no
-        # proposal is reliable enough instead of always consuming all 4%.
+        # proposal is reliable enough instead of always consuming the full budget.
         self.selection_threshold = 0.60
 
     @staticmethod

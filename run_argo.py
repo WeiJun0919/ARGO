@@ -93,7 +93,7 @@ def parse_args():
     )
     parser.add_argument("--stage2-steps-per-action", type=int, default=3)
     parser.add_argument("--stage3-steps", type=int, default=100)
-    parser.add_argument("--budget-ratio", type=float, default=0.04)
+    parser.add_argument("--budget-ratio", type=float, default=0.05)
     parser.add_argument("--movie-aug-pool-ratio", type=float, default=0.20)
     parser.add_argument("--movie-aug-oof-threshold", type=float, default=0.65)
     parser.add_argument("--movie-aug-minority-share", type=float, default=0.65)

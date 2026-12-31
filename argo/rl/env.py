@@ -46,7 +46,7 @@ class ARGOEnv:
         model,
         state_encoder,
         selectors,
-        budget_ratio=0.025,
+        budget_ratio=0.05,
         rollback_on_negative=True,
         proxy_reward_trainer=None,
         rollback_tolerance=0.003,
@@ -852,7 +852,7 @@ class ARGOEnv:
             noise_count_before = int(self._current_noise_count)
         else:
             noise_count_before = self._estimated_noise_count(self.dataset, self.model)
-        # The paper specifies *at most* 4% per operation.  For a tiny dataset a
+        # The default per-operation budget is 5%. For a tiny dataset a
         # forced minimum of one can exceed that cap, so zero budget means noop.
         budget = int(np.floor(old_n * self.budget_ratio))
 

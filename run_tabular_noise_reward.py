@@ -48,7 +48,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--warmup-epochs", type=int, default=6)
     parser.add_argument("--stage2-steps-per-action", type=int, default=3)
     parser.add_argument("--stage3-steps", type=int, default=100)
-    parser.add_argument("--budget-ratio", type=float, default=0.04)
+    parser.add_argument("--budget-ratio", type=float, default=0.05)
     parser.add_argument("--tabular-epochs", type=int, default=40)
     parser.add_argument("--tabular-batch-size", type=int, default=256)
     parser.add_argument("--tabular-lr", type=float, default=0.001)
@@ -73,8 +73,8 @@ def main() -> int:
     args = parse_args()
     if args.lambda_noise_reduction <= 0:
         raise SystemExit("--lambda-noise-reduction must be > 0 for this script")
-    if not (0 < args.budget_ratio <= 0.04):
-        raise SystemExit("--budget-ratio must be in (0, 0.04] in this script")
+    if not (0 < args.budget_ratio <= 0.05):
+        raise SystemExit("--budget-ratio must be in (0, 0.05] in this script")
     if args.stage3_steps <= 0 or args.stage3_min_steps > args.stage3_steps:
         raise SystemExit("stage3-min-steps must be positive and no greater than stage3-steps")
     if args.stage3_probe_interval <= 0 or args.stage3_low_gain_patience <= 0:
