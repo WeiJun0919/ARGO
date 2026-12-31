@@ -1,36 +1,46 @@
 # ARGO
 
-**Learning to clean training data across tabular, text, and image classification tasks**
+**Adaptive and Fine-Grained Data Governance via Hierarchical Reinforcement Learning**
+
+Jun Wei, Shuang Hao, and Yingqi Mu · Beijing Jiaotong University
 
 [Method](#method) · [Experimental scope](#experimental-scope) · [Setup](#setup) · [Running an experiment](#running-an-experiment) · [Evaluation](#evaluation)
 
-ARGO learns **which cleaning operation to apply** and **which training examples to modify**. A policy selects an operation based on the current state of the dataset and the history of previous decisions. An operation-specific neural selector then identifies candidate examples. Feedback from the downstream task guides subsequent decisions.
+ARGO formulates data governance as a sequence of decisions. A high-level policy chooses **which operation to apply** as the training data and downstream model evolve. An operation-specific selector decides **which examples to modify** and, for relabeling and feature repair, **how to correct them**.
 
-**Tabular data are the primary focus of this work.** The experimental setting covers seven tabular datasets with real-world errors or injected noise. ARGO applies the same decision process to text and image classification by adapting the data representation, available operations, and downstream classifier to each task.
+The paper evaluates ARGO on 11 datasets across three modalities. Tabular data are the primary focus, accounting for seven datasets. The same hierarchical framework also supports image and text classification.
 
 ## Method
 
-The [training procedure](argo/governance/trainer.py) separates learning to select examples from learning to schedule cleaning operations.
+The governance state combines global statistics, operation-specific signals, decision history, and changes over time. An adaptive gate weights operation-specific signals before the high-level policy selects an action. The low-level selectors rank candidates for **Remove**, **Relabel**, **Repair**, or **Augment**. The available operations depend on the task.
 
-| Stage | What is learned | Training procedure |
+The [three-stage training procedure](argo/governance/trainer.py) follows Section 4 of the paper.
+
+| Stage | Training procedure | Experimental setting |
 | --- | --- | --- |
-| I. Initialization | Initial selection scores | Warm up the selectors using detector estimates or low-loss examples. |
-| II. Selector refinement | Which examples to select for each operation | Freeze the operation policy and cycle through the available operations. Each selector receives three turns by default. |
-| III. Joint optimization | Which operation to apply and which examples to select | Optimize the operation policy with proximal policy optimization (PPO) and update the invoked selectors. The default limit is 100 steps. |
+| I. Warm-up | Identify high-confidence clean examples and introduce controlled corruptions to construct supervision for the selectors. | 6 epochs |
+| II. Selector refinement with fixed scheduling | Freeze and bypass the high-level policy and adaptive gate. Invoke operations in round-robin order and update only the active selector. | 3 rounds per operation |
+| III. End-to-end hierarchical optimization | Jointly optimize the adaptive gate, the high-level policy using proximal policy optimization (PPO), and the invoked selectors. | At most 100 governance decisions |
 
-Each [selection head](argo/selectors/neural_selector.py) maps four input features to a scalar logit through two hidden layers of 64 and 32 units, respectively, each followed by a ReLU activation. These dimensions describe the selector. The [downstream model](argo/models/downstream_model.py) depends on the classification task.
+Each action processes at most 4% of the training data. In this implementation, each [selection head](argo/selectors/neural_selector.py) uses two hidden layers of 64 and 32 units, respectively, each followed by a ReLU activation. Relabeling and repair also use correction heads.
+
+To reduce repeated evaluation and retraining costs, ARGO combines [proxy-based performance estimation](argo/governance/proxy_reward/) with [differential training](argo/models/downstream_model.py). The proxy estimates post-operation validation performance and its uncertainty. Differential training updates the downstream model primarily from examples affected by the operation. The paper also studies optional human feedback. The commands below use automated governance.
 
 ## Experimental scope
 
-The [dataset registry](argo/data/paper_registry.py) maps dataset identifiers to loaders. The table lists the configurations available through the shared experiment runner.
+Table 2 of the paper groups datasets by modality and noise source. The final column describes the downstream classifiers in this repository.
 
-| Data modality | Dataset identifiers | Default downstream classifier |
-| --- | --- | --- |
-| **Tabular** | `movie`, `animal`, `eeg`, `titanic`, `tax`, `iranian_churn`, `smart_factory` | Multilayer perceptron (MLP) |
-| Text | `agnews`, `trec` | Linear classifier trained with logistic loss |
-| Image | `cifar100` | ResNet-50 pretrained on ImageNet |
+| Modality | Datasets | Noise source | Downstream classifier |
+| --- | --- | --- | --- |
+| **Tabular** | Movie, Animal, EEG, Titanic | Real-world errors | MLP |
+| **Tabular** | Tax, Iranian Churn, Smart Factory | Six synthetic corruption types | MLP |
+| Image | Clothing-1M | Real-world errors | Separate pipeline required |
+| Image | CIFAR-100 | Label noise and class imbalance | ResNet-50 pretrained on ImageNet |
+| Text | AG News, TREC | Label noise and class imbalance | Linear classifier with logistic loss |
 
-Movie, Animal, EEG, and Titanic contain real-world errors. The remaining tabular datasets use controlled noise injection. For experiments with injected noise, the requested noise level and seed must match the prepared data.
+**Split protocol.** For datasets without an official split, the paper uses 70% of the data for training, 10% for validation, and 20% for testing. When an official train/test split lacks a validation set, 20% of the training examples are reserved for validation. Test labels are used only for evaluation.
+
+**Noise injection.** Synthetic corruption affects only the training split. The total corruption rate is 10%, 20%, 30%, 40%, or 50%, divided evenly among the applicable noise types. The six tabular corruptions are missing values, categorical value swaps, numerical outliers, class imbalance, functional dependency violations, and asymmetric label noise.
 
 ## Setup
 
@@ -66,12 +76,12 @@ Use [run_argo.py](run_argo.py) for all three modalities. The following example r
 ```bash
 python run_argo.py \
   --dataset movie --data-root data/movie \
-  --seed 61 --budget-ratio 0.04 \
+  --seed 61 --warmup-epochs 6 --budget-ratio 0.04 \
   --stage2-steps-per-action 3 --stage3-steps 100 \
   --device cpu --output-root outputs
 ```
 
-To change tasks, replace `--dataset` and `--data-root` together. For injected noise, set `--noise-rate` to the prepared percentage (`10`, `20`, `30`, `40`, or `50`). For example, `--noise-rate 30` selects a 30% noise setting. This argument does not inject additional errors into Movie.
+The [dataset registry](argo/data/paper_registry.py) accepts `movie`, `animal`, `eeg`, `titanic`, `tax`, `iranian_churn`, `smart_factory`, `cifar100`, `agnews`, and `trec` for these runs. To change tasks, replace `--dataset` and `--data-root` together. For injected noise, set `--noise-rate` to the prepared percentage (`10`, `20`, `30`, `40`, or `50`). For example, `--noise-rate 30` selects a 30% noise setting. This argument does not inject additional errors into Movie.
 
 The general runner uses a 128/64-unit MLP for both cleaning and final evaluation on tabular data. Two convenience scripts configure the same three-stage procedure for specific experimental settings.
 
@@ -81,6 +91,11 @@ The general runner uses a 128/64-unit MLP for both cleaning and final evaluation
 | [run_text_argo_low_loss.py](run_text_argo_low_loss.py) | Initializes selectors using low-loss examples for AG News and TREC. |
 
 ## Evaluation
+
+Section 6.1 reports two metrics.
+
+- **Downstream classification accuracy** is the fraction of held-out test examples classified correctly after governance.
+- **End-to-end governance time** is the elapsed wall-clock time from loading the corrupted training data through writing the final cleaned dataset. Individual stage timings cover only parts of this interval.
 
 Use validation performance to select checkpoints. Append `--validation-only` to the general runner to skip test scoring during development. Evaluate on the held-out test set after fixing the configuration.
 
