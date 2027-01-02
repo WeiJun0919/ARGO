@@ -149,7 +149,6 @@ def parse_args():
                         help="Method extension: on val-accuracy ties, prefer the checkpoint with lower mean val cross-entropy. Default off preserves the paper selection rule.")
     parser.add_argument("--ablate-state", nargs="*", default=[], choices=["s_g", "s_o", "s_h", "s_delta"])
     parser.add_argument("--flat-policy", action="store_true", help="w/o Hierarchy (legacy rank-only): heuristic-only selectors, hierarchical PPO kept")
-    parser.add_argument("--flat-joint-policy", action="store_true", help="w/o Hierarchy (paper-faithful): heuristic-only selectors + single flat governor jointly exploring operation-instance combinations in Stage III (flat_stage3.py)")
     parser.add_argument("--human-feedback", action="store_true", help="w/ Human: simulated human feedback via model consensus")
     parser.add_argument("--skip-stage1-warmup", action="store_true", help="w/o Stage I: skip supervised selector warm start")
     parser.add_argument("--save-dataset-artifacts", action="store_true")
@@ -709,13 +708,11 @@ def main():
         actions = [name for name in actions if name not in drop]
         selectors = {name: selector for name, selector in selectors.items() if name not in drop}
         print(f"[actions] excluded={sorted(drop)} remaining={actions}", flush=True)
-    if args.flat_policy or args.flat_joint_policy:
+    if args.flat_policy:
         for _sel in selectors.values():
             if hasattr(_sel, "policy_rank_weight"):
                 _sel.policy_rank_weight = 0.0
         print("[ablation] flat-policy: selector policy_rank_weight=0 (heuristic-only)", flush=True)
-    if args.flat_joint_policy:
-        print("[ablation] flat-joint-policy: Stage III uses a single flat governor over operation-instance combinations (paper Sec. 6.3.1)", flush=True)
     # Native families follow the requested current-parameter differential path.
     model, downstream_family = build_downstream(args, dataset)
     encoder = StateEncoder(
@@ -820,15 +817,7 @@ def main():
     stage2_cpu_seconds = time.process_time() - stage2_cpu_started
     stage3_started = time.perf_counter()
     stage3_cpu_started = time.process_time()
-    if args.flat_joint_policy:
-        from flat_stage3 import run_flat_stage3
-        stage3_logs = run_flat_stage3(
-            trainer, args.stage3_steps,
-            feedback_provider=_feedback_provider,
-            random_state=effective_model_seed(args),
-        )
-    else:
-        stage3_logs = trainer.joint_train(args.stage3_steps, feedback_provider=_feedback_provider)
+    stage3_logs = trainer.joint_train(args.stage3_steps, feedback_provider=_feedback_provider)
     stage3_seconds = time.perf_counter() - stage3_started
     stage3_cpu_seconds = time.process_time() - stage3_cpu_started
     if args.save_final_state_artifact:
@@ -957,7 +946,6 @@ def main():
             "stage1_downstream_epoch_ratio": args.stage1_downstream_epoch_ratio,
             "lambda_noise_reduction": args.lambda_noise_reduction,
             "best_tiebreak_val_loss": args.best_tiebreak_val_loss,
-            "flat_joint_policy": args.flat_joint_policy,
             "stage2_steps_per_action": args.stage2_steps_per_action,
             "stage3_steps": args.stage3_steps,
             "per_action_budget_ratio": args.budget_ratio,
