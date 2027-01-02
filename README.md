@@ -20,6 +20,16 @@ The governance state combines global statistics, operation-specific signals, dec
 2. **Selector refinement.** Freeze the high-level policy and gate, cycle through the operations, and update the active selector using downstream feedback.
 3. **Joint optimization.** Train the policy, gate, and selectors together so that operation choices and sample-level decisions adapt to one another.
 
+The low-level selection networks use two ReLU hidden layers of 64 and 32 units.
+Relabel and Repair have separate correction networks with the same hidden-layer
+widths. Relabel uses downstream and out-of-fold class probabilities and the
+observed label to propose a residual class correction with an abstention gate.
+Repair uses the original feature values, a masked context view, and the repair
+mask to predict bounded numeric residuals or valid categorical values. The
+Movie language repair path also restricts proposals to schema-declared
+code-to-name equivalents. Dataset-specific training annotations and clean
+references are not inputs to this correction path.
+
 ARGO combines [proxy estimates of validation performance](argo/governance/proxy_reward/) with [differential training](argo/models/downstream_model.py) to reduce the cost of repeated evaluation and retraining. The paper also studies optional human feedback.
 
 ## Experimental scope
@@ -86,6 +96,8 @@ The general runner uses a 128/64-unit MLP for both cleaning and final evaluation
 | --- | --- |
 | [run_tabular_noise_reward.py](run_tabular_noise_reward.py) | Enables a noise-reduction reward and validation-based early stopping for Movie, Tax, Iranian Churn, and Smart Factory. Uses a 32/16-unit MLP during cleaning and a fresh 128/64-unit MLP for evaluation. |
 | [run_text_argo_low_loss.py](run_text_argo_low_loss.py) | Initializes selectors using low-loss examples for AG News and TREC. |
+| [run_paper_reproduction.py](run_paper_reproduction.py) | Runs the full paper configuration with optional saved dataset artifacts. |
+| [run_paper_reproduction_prepared.py](run_paper_reproduction_prepared.py) | Runs the prepared Movie split through the paper configuration. |
 
 ## Evaluation
 

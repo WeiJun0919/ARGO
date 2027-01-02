@@ -135,31 +135,92 @@ class _SelectorMLP:
             self._step(x, np.asarray(decision).reshape(-1), float(adv), lr)
 
 
+def _correction_inputs(model_p, independent_p, observed):
+    """C model scores, C cross-fitted scores, observed one-hot, total variation."""
+    p = np.asarray(model_p, dtype=float)
+    q = p if independent_p is None else np.asarray(independent_p, dtype=float)
+    labels = np.asarray(observed, dtype=int).reshape(-1)
+    if p.ndim != 2 or p.shape != q.shape or len(p) != len(labels):
+        raise ValueError("Misaligned relabel probabilities")
+    if np.any((labels < 0) | (labels >= p.shape[1])):
+        raise ValueError("Observed label outside model class range")
+    if not (np.isfinite(p).all() and np.isfinite(q).all()):
+        raise ValueError("Nonfinite class probabilities")
+    hot = np.zeros_like(p)
+    hot[np.arange(len(p)), labels] = 1.
+    return np.column_stack((p, q, hot, .5 * np.abs(p-q).sum(axis=1)))
+
+
 class _CorrectionMLP:
-    """Deterministic sample-conditioned correction network (CE or MSE)."""
-    def __init__(self, in_dim, out_dim, seed=61, hidden=64, categorical=False):
-        self.in_dim=int(in_dim); self.out_dim=int(out_dim); self.categorical=bool(categorical)
-        rng=np.random.default_rng(seed)
-        self.w1=rng.normal(0,np.sqrt(2/max(1,self.in_dim)),(self.in_dim,hidden)); self.b1=np.zeros(hidden)
-        self.w2=rng.normal(0,np.sqrt(2/hidden),(hidden,self.out_dim)); self.b2=np.zeros(self.out_dim)
-    def forward(self,x):
-        x=np.asarray(x,dtype=float).reshape(-1,self.in_dim); h=np.maximum(x@self.w1+self.b1,0)
-        return h,h@self.w2+self.b2
-    def fit(self,x,y,epochs=20,lr=.01,weights=None):
-        x=np.asarray(x,dtype=float).reshape(-1,self.in_dim); y=np.asarray(y); n=len(x)
-        if not n:return 0.
-        w=np.ones(n) if weights is None else np.asarray(weights,dtype=float); w=w/(w.mean()+1e-12)
-        for _ in range(max(1,int(epochs))):
-            h,z=self.forward(x)
+    """Independent 64/32 ReLU network for class logits or repair values."""
+    def __init__(self, in_dim, out_dim, seed=61, categorical=False,
+                 change_gate=False):
+        self.in_dim, self.out_dim = int(in_dim), int(out_dim)
+        self.categorical = categorical
+        self.change_gate = bool(change_gate)
+        self.class_dim = self.out_dim - int(self.change_gate)
+        rng = np.random.default_rng(seed)
+        self.w1 = rng.normal(0, np.sqrt(2 / in_dim), (in_dim, 64))
+        self.b1 = np.zeros(64)
+        self.w2 = rng.normal(0, np.sqrt(2 / 64), (64, 32))
+        self.b2 = np.zeros(32)
+        self.w3 = np.zeros((32, out_dim))
+        self.residual_scale = 1.
+        self.b3 = np.zeros(out_dim)
+
+    def _layers(self, x):
+        h1 = np.maximum(x @ self.w1 + self.b1, 0)
+        h2 = np.maximum(h1 @ self.w2 + self.b2, 0)
+        z = h2 @ self.w3 + self.b3
+        if self.categorical:
+            c = self.class_dim
+            base = .30 * x[:, :c] + .70 * x[:, c:2*c]
+            z[:, :c] = np.log(np.clip(base, 1e-12, 1.)) + self.residual_scale * z[:, :c]
+        return h1, h2, z
+
+    def forward(self, x):
+        _, h2, z = self._layers(np.asarray(x, dtype=float))
+        return h2, z
+
+    def fit(self, x, y, epochs=20, lr=.01, weights=None):
+        x, y = np.asarray(x, dtype=float), np.asarray(y)
+        n = len(x)
+        if not n:
+            return 0.
+        w = np.ones(n) if weights is None else np.asarray(weights, dtype=float).reshape(n)
+        w = w / (w.mean() + 1e-12)
+        for _ in range(max(1, int(epochs))):
+            h1, h2, z = self._layers(x)
             if self.categorical:
-                z=z-z.max(axis=1,keepdims=True); pred=np.exp(np.clip(z,-40,40)); pred/=pred.sum(axis=1,keepdims=True)+1e-12
-                dz=pred; dz[np.arange(n),y.astype(int)]-=1; dz*=w[:,None]/n
-            else: dz=(z-np.asarray(y,dtype=float).reshape(n,self.out_dim))*w[:,None]/n
-            gw2=h.T@dz; gb2=dz.sum(axis=0); dh=dz@self.w2.T; dh[h<=0]=0
-            self.w1-=lr*(x.T@dh); self.b1-=lr*dh.sum(axis=0); self.w2-=lr*gw2; self.b2-=lr*gb2
-        return float(np.mean(dz*dz))
-    def update(self,x,target,lr=.01):
-        self.fit(x,target,epochs=1,lr=lr)
+                c = self.class_dim
+                dz = np.zeros_like(z)
+                class_logits = z[:, :c]
+                p = np.exp(class_logits - class_logits.max(axis=1, keepdims=True))
+                p /= p.sum(axis=1, keepdims=True)
+                p[np.arange(n), y.astype(int).reshape(n)] -= 1
+                dz[:, :c] = p
+                if self.change_gate:
+                    observed = x[:, 2*c:3*c].argmax(axis=1)
+                    target_change = (y.astype(int).reshape(n) != observed).astype(float)
+                    gate = 1. / (1. + np.exp(-np.clip(z[:, c], -30., 30.)))
+                    dz[:, c] = gate - target_change
+            else:
+                dz = (z - y.reshape(n, self.out_dim)) / self.out_dim
+            dz *= w[:, None] / n
+            self.backward(x, h1, h2, dz, lr)
+        return float(np.mean(dz * dz))
+
+    def backward(self, x, h1, h2, dz, lr):
+        dz = dz * self.residual_scale
+        dh2 = (dz @ self.w3.T) * (h2 > 0)
+        dh1 = (dh2 @ self.w2.T) * (h1 > 0)
+        grads = (x.T @ dh1, dh1.sum(0), h1.T @ dh2, dh2.sum(0), h2.T @ dz, dz.sum(0))
+        norm = np.sqrt(sum(np.sum(g*g) for g in grads))
+        if not np.isfinite(norm):
+            raise FloatingPointError("Nonfinite correction gradient")
+        for par, g in zip((self.w1,self.b1,self.w2,self.b2,self.w3,self.b3), grads):
+            par -= lr * g / max(1., norm / 5.)
+        return norm
 
 
 class NeuralSelectorBase(BaseSelector):
@@ -190,6 +251,9 @@ class NeuralSelectorBase(BaseSelector):
         self._last_policy_batch = None
         self._correction_bias = None
         self._relabel_head = None
+        self.correction_counts = dict(trained_rows=0, proposed_rows=0, evaluated_rows=0,
+                                      committed_changes=0, reward_updates=0)
+        self._explore_repair = False
         self._last_correction_batch = None
         # The paper budget is an upper bound.  A selector may abstain when no
         # proposal is reliable enough instead of always consuming the full budget.
@@ -211,43 +275,31 @@ class NeuralSelectorBase(BaseSelector):
     def _relabel_correction_logits(self, observed, evidence, features=None):
         """pi_corr(v_hat | u) for relabeling.
 
-        The correction head is a per-observed-class log-prior over the corrected
-        label -- the closed-form cross-entropy solution of Eq. (7) on the
-        Stage-I synthetic pairs, refined by the reward-gated term of Eq. (8).
-        It is combined with the model evidence as a log-posterior, so the head
-        genuinely participates in producing the applied label.
-
-        Returns (logits, ok).  ok is False whenever the head is unavailable or
-        its shape disagrees with the evidence; callers must then fall back to
-        the plain model argmax, i.e. the pre-patch behaviour.
+        Apply the same log-probability offset as supervised training.
         """
-        if self._correction_bias is None:
+        if self._relabel_head is None or features is None:
             return None, False
-        prior_full = np.asarray(self._correction_bias, dtype="float64")
-        if prior_full.ndim != 2:
-            return None, False
-        evidence = np.asarray(evidence, dtype="float64")
-        n_cls = int(evidence.shape[1])
-        if int(prior_full.shape[1]) != n_cls:
-            fitted = np.full((prior_full.shape[0], n_cls),
-                             -np.log(max(n_cls, 2)), dtype="float64")
-            k = min(int(prior_full.shape[1]), n_cls)
-            fitted[:, :k] = prior_full[:, :k]
-            prior_full = fitted
-        observed = np.asarray(observed, dtype="int64").clip(0, prior_full.shape[0] - 1)
-        prior = prior_full[observed]
-        if prior.shape != evidence.shape:
-            return None, False
-        blend = self._corr_cfg().correction_blend
-        if self._relabel_head is not None and features is not None:
-            fx=np.asarray(features,dtype=float)
-            if fx.ndim==1: fx=fx[:,None]
-            fx=np.clip(np.nan_to_num(fx,nan=0.0,posinf=1.0,neginf=0.0),0.0,1.0)
-            if fx.shape[1]<4: fx=np.pad(fx,((0,0),(0,4-fx.shape[1])))
-            _,learned=self._relabel_head.forward(fx[:,:4])
-            if learned.shape==evidence.shape: prior=learned
-        logits = blend * prior + np.log(np.clip(evidence, 1e-12, None))
+        if self._relabel_head.class_dim != evidence.shape[1]:
+            raise ValueError("Class count changed since correction warmup")
+        _, logits = self._relabel_head.forward(features)
+        self.correction_counts["proposed_rows"] += len(features)
         return logits, True
+
+    def _relabel_decision(self, logits, observed):
+        """Apply a class residual only when the learned gate supports a change."""
+        observed = np.asarray(observed, dtype=int)
+        c = self._relabel_head.class_dim
+        probabilities = self._softmax_rows(logits[:, :c])
+        target = probabilities.argmax(axis=1)
+        row = np.arange(len(observed))
+        margin = probabilities[row, target] - probabilities[row, observed]
+        if self._relabel_head.change_gate:
+            gate = self._sigmoid(logits[:, c])
+        else:
+            gate = np.ones(len(observed))
+        change = (target != observed) & (gate >= 0.5) & (margin >= 0.15)
+        chosen = np.where(change, target, observed)
+        return chosen, probabilities, gate
 
     def warmup(self, dataset, model, clean_y_train=None, epochs=6):
         """
@@ -373,22 +425,18 @@ class NeuralSelectorBase(BaseSelector):
         accuracies=[float(((prob>=.5).astype(float)==target).mean())]
         if verbose: print(f"    [selector MLP warmup] loss={losses[-1]:.4f} acc={accuracies[-1]:.3f}")
         if isinstance(self, NeuralRelabelSelector):
-            n_classes = int(max(y_clean_arr.max(), y_synth_arr.max()) + 1)
-            counts = np.ones((n_classes, n_classes), dtype="float32")
-            for noisy_label, clean_label, weight in zip(y_synth_arr, y_clean_arr, pair_weights):
-                counts[int(noisy_label), int(clean_label)] += float(weight)
-            transition = counts / counts.sum(axis=1, keepdims=True)
-            self._correction_bias = np.log(transition + 1e-8)
+            pair_probs = (shared["proba"] if shared and shared.get("proba") is not None
+                          else model.predict_proba(X_flat))
+            pair_proba = np.asarray(pair_probs, dtype=float)
+            n_classes = pair_proba.shape[1]
             # Match the live Relabel head's four inputs exactly: mismatch,
             # normalized observed-label loss, confidence, and ensemble disagreement.
             if shared and shared.get("proba") is not None:
-                pair_proba = np.asarray(shared["proba"], dtype=float)
                 pair_losses = np.asarray(shared.get("losses"), dtype=float)
                 pair_disagreement = np.asarray(
                     shared.get("disagreement", np.zeros(n, dtype=float)), dtype=float
                 )
             else:
-                pair_proba = np.asarray(model.predict_proba(X_flat), dtype=float)
                 pair_losses = None
                 pair_disagreement = None
             pair_pred = pair_proba.argmax(axis=1)
@@ -411,9 +459,21 @@ class NeuralSelectorBase(BaseSelector):
             relabel_x=np.clip(np.nan_to_num(relabel_x,nan=0.0,posinf=1.0,neginf=0.0),0.0,1.0)
             self._selection_head.fit(relabel_x,target,epochs=max(8,int(epochs)*4),
                                      lr=max(.005,min(.04,float(lr)*8)),weights=pair_weights)
-            self._relabel_head = _CorrectionMLP(4, n_classes, seed=61, categorical=True)
-            self._relabel_head.fit(relabel_x,y_clean_arr,epochs=max(20,int(epochs)*8),
-                                   lr=max(.005,min(.03,float(lr)*6)),weights=pair_weights)
+            independent = getattr(self, "_pair_independent", None)
+            self._pair_independent = None
+            correction_x = _correction_inputs(pair_proba, independent, y_synth_arr)
+            changed = y_synth_arr != y_clean_arr
+            corr_weights = pair_weights.astype(float).copy()
+            if changed.any() and not changed.all():
+                for mask in (changed, ~changed):
+                    corr_weights[mask] /= corr_weights[mask].sum()
+            self._relabel_head = _CorrectionMLP(correction_x.shape[1], n_classes + 1,
+                                                seed=61, categorical=True,
+                                                change_gate=True)
+            self._relabel_head.residual_scale = float(self._corr_cfg().correction_blend)
+            self.correction_counts["trained_rows"] += len(correction_x)
+            self._relabel_head.fit(correction_x,y_clean_arr,epochs=max(20,int(epochs)*8),
+                                   lr=max(.005,min(.03,float(lr)*6)),weights=corr_weights)
         self._pair_stats = {
             "n_pairs": n,
             "mean_loss": self.last_loss,
@@ -525,35 +585,78 @@ class NeuralSelectorBase(BaseSelector):
         target = np.array([1.0 if int(i) in accepted else 0.0 for i in batch["candidate_indices"][mask]])
         error = target - batch["probabilities"][mask]
         self._selection_head.fit(batch["features"][mask], target, epochs=1, lr=self._policy_lr)
-        if self._correction_bias is not None and getattr(feedback, "corrected_labels", None):
-            for index, clean_label in feedback.corrected_labels.items():
-                if 0 <= int(index) < len(dataset.y_train):
-                    observed = int(dataset.y_train[int(index)])
-                    self._correction_bias[observed] *= 0.99
-                    self._correction_bias[observed, int(clean_label)] += self._policy_lr
+        corr = self._last_correction_batch
+        labels = getattr(feedback, "corrected_labels", None)
+        if labels and self._relabel_head is not None and corr is not None:
+            for k, row in enumerate(corr["indices"]):
+                if int(row) in labels:
+                    self._relabel_head.fit(corr["features"][k:k+1], [labels[int(row)]],
+                                           epochs=1, lr=self._policy_lr)
+
+    def align_correction(self, indices, modifications):
+        """Discard filtered rows and externally overridden proposals before reward."""
+        c = self._last_correction_batch
+        if c is None:
+            return
+        lookup = {int(v): i for i, v in enumerate(c["indices"])}
+        keep = []
+        for j, row in enumerate(indices):
+            k = lookup.get(int(row))
+            if k is None:
+                continue
+            if "chosen" in c and modifications["new_labels"][j] != c["chosen"][k]:
+                continue
+            if "gradient" in c and not np.allclose(modifications["repaired_X"][j],
+                                                     c["values"][k], equal_nan=True):
+                continue
+            keep.append(k)
+        self._last_correction_batch = {key: val[keep] for key,val in c.items()} if keep else None
 
     def update_with_reward(self, reward, accepted=True):
         self.last_reward_update = float(reward)
         batch = self._last_policy_batch
+        corr = self._last_correction_batch
+        self._last_correction_batch = None
         if batch is None:
             return
         advantage = float(reward) - self._reward_baseline
         self._reward_baseline = 0.9 * self._reward_baseline + 0.1 * float(reward)
         self._selection_head.reward(batch["features"], batch["decisions"], advantage, lr=self._policy_lr)
-        corr = self._last_correction_batch
-        if corr is not None and self._correction_bias is not None:
-            for observed, chosen, probability in zip(corr["observed"], corr["chosen"], corr["probabilities"]):
-                grad = -np.asarray(probability, dtype="float32")
-                grad[int(chosen)] += 1.0
-                self._correction_bias[int(observed)] += self._policy_lr * advantage * grad
-            if self._relabel_head is not None and "features" in corr:
-                self._relabel_head.update(corr["features"],np.asarray(corr["chosen"],dtype=int),
-                                          lr=self._policy_lr*max(0.0,advantage))
+        if corr is None:
+            return
+        x = corr["features"]
+        self.correction_counts["evaluated_rows"] += len(x)
+        if accepted:
+            self.correction_counts["committed_changes"] += int(corr["changed"].sum())
+        # Rollbacks must never reinforce a proposal when the baseline is negative.
+        adv = np.clip(advantage if accepted else min(advantage, float(reward), 0.), -2., 2.)
+        if not adv:
+            return
+        if "gradient" in corr:
+            if not self._corr_cfg().repair_reward_updates:
+                return
+            head = self._repair_head
+            dz = corr["gradient"] / max(1, corr["mask"].sum())
+        else:
+            head = self._relabel_head
+            # Signed cross-entropy surrogate for greedy categorical decisions.
+            class_grad = corr["probabilities"].copy()
+            class_grad[np.arange(len(x)), corr["chosen"]] -= 1.
+            if head.change_gate:
+                dz = np.column_stack((class_grad,
+                    corr["gate"] - corr["changed"].astype(float)))
+            else:
+                dz = class_grad
+            dz /= len(x)
+        h1, h2, _ = head._layers(x)
+        if head.backward(x, h1, h2, adv * dz, .002 if "gradient" in corr else .01):
+            self.correction_counts["reward_updates"] += 1
 
     def stats(self):
         base = {
             "last_loss": self.last_loss,
             "last_feedback_loss": self.last_feedback_loss,
+            "correction_counts": self.correction_counts.copy(),
             "last_reward_update": self.last_reward_update,
             "reward_baseline": float(self._reward_baseline),
             "policy_weight_norm": (
@@ -564,7 +667,7 @@ class NeuralSelectorBase(BaseSelector):
             "selection_threshold": float(self.selection_threshold),
             "relabel_correction_head_active": bool(
                 self._corr_cfg().relabel_correction_head
-                and self._correction_bias is not None
+                and self._relabel_head is not None
             ),
         }
         if self.ilde_result:
@@ -585,6 +688,9 @@ class NeuralSelectorBase(BaseSelector):
             base["relabel_correction_head"] = {
                 "seed": 61, "loss": "cross_entropy", "input_dim": self._relabel_head.in_dim,
                 "output_dim": self._relabel_head.out_dim,
+                "base_weights": [.30,.70], "residual_scale": self._relabel_head.residual_scale,
+                "hidden_dims": [64, 32],
+                "w3": self._relabel_head.w3.tolist(), "b3": self._relabel_head.b3.tolist(),
                 "w1": self._relabel_head.w1.tolist(), "b1": self._relabel_head.b1.tolist(),
                 "w2": self._relabel_head.w2.tolist(), "b2": self._relabel_head.b2.tolist(),
             }
@@ -659,6 +765,15 @@ class NeuralRemoveSelector(NeuralSelectorBase):
 
 class NeuralRelabelSelector(NeuralSelectorBase):
     """Relabel selector: identifies samples whose labels should be corrected."""
+
+    def prepare_correction_evidence(self, dataset, pairs):
+        self._pair_independent = None
+        indices = np.array([getattr(pair, "source_index", -1) for pair in pairs], int)
+        if (indices < 0).any():
+            return
+        aux = get_oof_probabilities(dataset)
+        if aux is not None:
+            self._pair_independent = aux[indices]
 
     def __init__(self):
         super().__init__()
@@ -757,25 +872,25 @@ class NeuralRelabelSelector(NeuralSelectorBase):
         )
         observed = y[idx]
         evidence = combined[idx]
+        correction_x = _correction_inputs(proba[idx], oof[idx], observed)
         corr_logits, corr_ok = (
-            self._relabel_correction_logits(observed, evidence, features[idx])
+            self._relabel_correction_logits(observed, evidence, correction_x)
             if (len(idx) and self._corr_cfg().relabel_correction_head)
             else (None, False)
         )
         if corr_ok:
-            # pi_corr produces the applied correction; its own distribution is
-            # what Eq. (8) differentiates, so cache that rather than the raw
-            # model evidence.
-            correction_proba = self._softmax_rows(corr_logits)
-            new_labels = correction_proba.argmax(axis=1)
+            new_labels, correction_proba, change_gate = self._relabel_decision(
+                corr_logits, observed,
+            )
         else:
             correction_proba = evidence
             new_labels = pred[idx]
         self._last_correction_batch = {
             "observed": observed.copy(), "chosen": new_labels.copy(),
             "probabilities": correction_proba.copy(),
-            "features": np.clip(np.nan_to_num(features[idx],nan=0.0,posinf=1.0,neginf=0.0),0.0,1.0),
-        } if len(idx) else None
+            "features": correction_x, "indices": idx.copy(), "changed": new_labels != observed,
+            "gate": change_gate.copy(),
+        } if len(idx) and corr_ok else None
         return idx, {"new_labels": new_labels}
 
 
@@ -948,60 +1063,51 @@ class NeuralRepairSelector(NeuralSelectorBase):
     def __init__(self):
         super().__init__()
         self.selection_threshold = 0.70
-        self._repair_coef = None
-        self._repair_head = None
-        self._repair_reward_mix = 1.0
-        self._repair_intercept = None
+        self._repair_head = self._codec = None
         self._repair_correction_loss = None
-        # Stage-I replay buffer and median fallback map, retained so Eq. (7)
-        # can keep supervising the correction head when Eq. (8) rewards arrive.
-        self._repair_replay_x = None
-        self._repair_replay_y = None
-        self._repair_median = None
-        self._repair_cat_map = None
-        self._repair_cat_support = None
-        self._repair_reward_updates = 0
-        self._repair_shrink_steps = 0
+        self._repair_cat_support = {}
+        self._language = []
+
+    def prepare_correction_evidence(self, dataset, pairs):
+        names = getattr(dataset, "feature_names", None)
+        self._language = [j for j, name in enumerate(names if names is not None else [])
+                          if str(name).startswith("language=")]
 
     def warmup_with_pairs(self, pairs, X_all, y_all, model, epochs=2,
-                          batch_size=64, lr=0.001, verbose=False):
-        result = super().warmup_with_pairs(
-            pairs, X_all, y_all, model, epochs=epochs,
-            batch_size=batch_size, lr=lr, verbose=verbose,
-        )
-        repair_pairs = [
-            pair for pair in pairs
-            if pair.noise_type in {"feature_corrupt", "outlier"}
-            and getattr(pair, "x_clean", None) is not None
-        ]
-        if repair_pairs:
-            corrupted = np.asarray([np.asarray(p.x).reshape(-1) for p in repair_pairs], dtype=float)
-            clean = np.asarray([np.asarray(p.x_clean).reshape(-1) for p in repair_pairs], dtype=float)
-            corrupted = np.nan_to_num(corrupted, nan=0.0, posinf=0.0, neginf=0.0)
-            clean = np.nan_to_num(clean, nan=0.0, posinf=0.0, neginf=0.0)
-            x_mean, y_mean = corrupted.mean(axis=0), clean.mean(axis=0)
-            covariance = np.mean((corrupted - x_mean) * (clean - y_mean), axis=0)
-            variance = np.mean((corrupted - x_mean) ** 2, axis=0) + 1e-6
-            self._repair_coef = np.clip(covariance / variance, 0.0, 2.0)
-            if corrupted.shape[1] == clean.shape[1]:
-                self._repair_head = _CorrectionMLP(corrupted.shape[1], clean.shape[1], seed=61)
-                self._repair_head.fit(corrupted,clean,epochs=30,lr=.01)
-            self._repair_intercept = y_mean - self._repair_coef * x_mean
-            predicted = corrupted * self._repair_coef + self._repair_intercept
-            if self._repair_head is not None:
-                _, predicted = self._repair_head.forward(corrupted)
-            self._repair_correction_loss = float(np.mean((predicted - clean) ** 2))
-            keep = min(len(corrupted), 4096)
-            self._repair_replay_x = np.array(corrupted[:keep], dtype="float64", copy=True)
-            self._repair_replay_y = np.array(clean[:keep], dtype="float64", copy=True)
-            self._repair_median = np.median(self._repair_replay_y, axis=0)
-            result["correction_loss"] = self._repair_correction_loss
-            if self._corr_cfg().repair_categorical_ce:
-                self._repair_cat_map, cat_idx = self._fit_categorical_correction(
-                    corrupted, clean,
-                )
-                result["categorical_correction_columns"] = int(len(cat_idx))
+                          batch_size=64, lr=.001, verbose=False, **shared):
+        from .masked_corr import MaskedRepair
+        result = super().warmup_with_pairs(pairs, X_all, y_all, model, epochs=epochs,
+            batch_size=batch_size, lr=lr, verbose=verbose, **shared)
+        examples = [p for p in pairs if p.noise_type in ("feature_corrupt","outlier","clean")
+                    and getattr(p, "x_clean", None) is not None]
+        if not examples:
+            raise ValueError("Repair warmup requires paired training features")
+        raw = np.stack([np.asarray(p.x, float).ravel() for p in examples])
+        clean = np.stack([np.asarray(p.x_clean, float).ravel() for p in examples])
+        clean[~np.isfinite(clean)] = np.nan
+        cats = self._infer_categorical_columns(clean) if self._corr_cfg().repair_categorical_ce else []
+        self._codec = MaskedRepair(clean, cats, _CorrectionMLP, self._language)
+        self._repair_head = self._codec.net
+        self._repair_cat_support = {j:set(v) for j,v in self._codec.levels.items()}
+        self._repair_correction_loss = self._codec.fit(raw, clean, max(30, epochs*5))
+        self.correction_counts["trained_rows"] += len(raw)
+        result["correction_loss"] = self._repair_correction_loss
         return result
+
+    def _correct_cells(self, X, idx, mask, onehot=None):
+        self._last_correction_batch = None
+        raw = np.asarray(X[idx], dtype=float)
+        if not mask.any():
+            return raw
+        if self._codec is None:
+            raise RuntimeError("Repair requires Stage I training before use")
+        values, batch = self._codec.propose(raw, mask, self._explore_repair, onehot)
+        values = values.astype(X.dtype)
+        changed = mask & ~np.isclose(raw, values, equal_nan=True)
+        self._last_correction_batch = dict(batch, indices=idx.copy(), values=values.copy(),
+                                           changed=changed)
+        self.correction_counts["proposed_rows"] += len(raw)
+        return values
 
     @staticmethod
     def _infer_categorical_columns(clean, max_levels=20):
@@ -1028,30 +1134,6 @@ class NeuralRepairSelector(NeuralSelectorBase):
                 cat.append(j)
         return np.asarray(cat, dtype=int)
 
-    def _fit_categorical_correction(self, corrupted, clean):
-        """Eq. (7) instantiated with cross-entropy for categorical attributes.
-
-        The CE-optimal categorical predictor is the empirical conditional
-        P(clean level | corrupted level), so this is the closed-form solution
-        of Lcorr rather than an approximation of it.
-        """
-        cat_idx = self._infer_categorical_columns(clean)
-        mapping = {}
-        support = {}
-        for j in cat_idx:
-            src = np.round(np.nan_to_num(corrupted[:, j])).astype("int64")
-            dst = np.round(np.nan_to_num(clean[:, j])).astype("int64")
-            fallback = int(np.bincount(np.clip(dst, 0, None)).argmax()) if dst.size else 0
-            table = {}
-            for s, d in zip(src, dst):
-                bucket = table.setdefault(int(s), {})
-                bucket[int(d)] = bucket.get(int(d), 0) + 1
-            resolved = {s: max(c.items(), key=lambda kv: kv[1])[0] for s, c in table.items()}
-            mapping[int(j)] = (resolved, fallback)
-            support[int(j)] = {int(v) for v in np.unique(dst)}
-        self._repair_cat_support = support
-        return mapping, cat_idx
-
     def _categorical_outlier_cells(self, repair_view, repairable):
         """Cells whose categorical level lies outside the Stage-I clean support.
 
@@ -1063,7 +1145,7 @@ class NeuralRepairSelector(NeuralSelectorBase):
         Returned column indices are LOCAL to ``repairable``.
         """
         support = getattr(self, "_repair_cat_support", None)
-        if not self._repair_cat_map or not support:
+        if not self._repair_cat_support or not support:
             return np.empty((0, 2), dtype="int64")
         repairable = np.asarray(repairable).reshape(-1).astype("int64")
         local_of = {int(c): k for k, c in enumerate(repairable.tolist())}
@@ -1084,18 +1166,6 @@ class NeuralRepairSelector(NeuralSelectorBase):
         if not out_rows:
             return np.empty((0, 2), dtype="int64")
         return np.column_stack([np.concatenate(out_rows), np.concatenate(out_cols)])
-
-    def _apply_categorical_correction(self, source, predicted, rows, cols):
-        """Overwrite the categorical cells with the Eq. (7) CE head's output."""
-        out = predicted
-        for row, col in zip(rows, cols):
-            entry = self._repair_cat_map.get(int(col))
-            if entry is None:
-                continue
-            resolved, fallback = entry
-            key = int(np.round(float(np.nan_to_num(source[row, col]))))
-            out[row, col] = float(resolved.get(key, fallback))
-        return out
 
     def _score_batch(self, X_batch, y_synth_batch, model):
         """Repair-specific scoring: based on MAD outlier detection.
@@ -1150,7 +1220,7 @@ class NeuralRepairSelector(NeuralSelectorBase):
         rows, local_cols = np.where((z > 3.0) | ~np.isfinite(repair_view))
         rows = np.asarray(rows, dtype="int64")
         local_cols = np.asarray(local_cols, dtype="int64")
-        if self._corr_cfg().repair_categorical_ce and self._repair_cat_map:
+        if self._corr_cfg().repair_categorical_ce and self._repair_cat_support:
             extra = self._categorical_outlier_cells(repair_view, repairable)
             if len(extra):
                 merged = np.unique(
@@ -1159,119 +1229,24 @@ class NeuralRepairSelector(NeuralSelectorBase):
                 rows = merged[:, 0].astype("int64")
                 local_cols = merged[:, 1].astype("int64")
         cols = repairable[local_cols]
-        if len(rows) > 0:
-            if self._repair_coef is not None and self._repair_coef.size == X_full.shape[1]:
-                safe = repaired.copy()
-                bad_rows, bad_cols = np.where(~np.isfinite(safe))
-                if len(bad_rows):
-                    local_lookup = {int(c): i for i, c in enumerate(repairable)}
-                    for bad_row, bad_col in zip(bad_rows, bad_cols):
-                        if int(bad_col) in local_lookup:
-                            safe[bad_row, bad_col] = med[local_lookup[int(bad_col)]]
-                        else:
-                            safe[bad_row, bad_col] = 0.0
-                predicted = safe * self._repair_coef + self._repair_intercept
-                if self._repair_head is not None and safe.shape[1] == self._repair_head.in_dim:
-                    _, neural_pred = self._repair_head.forward(safe)
-                    predicted = ((1.0-self._repair_reward_mix)*predicted
-                                 + self._repair_reward_mix*neural_pred)
-                low = np.nanquantile(X_full, 0.01, axis=0)
-                high = np.nanquantile(X_full, 0.99, axis=0)
-                predicted = np.clip(predicted, low, high)
-                if self._corr_cfg().repair_categorical_ce and self._repair_cat_map:
-                    predicted = self._apply_categorical_correction(
-                        safe, predicted, rows, cols,
-                    )
-                repaired[rows, cols] = predicted[rows, cols]
-                if self._corr_cfg().repair_reward_updates:
-                    # Eq. (8) gate.  Only cached when the reward update is on:
-                    # the pre-patch selector never cached repair cells, so the
-                    # OFF path stays identical in internal state too.
-                    self._last_correction_batch = {
-                        "rows": rows.copy(), "cols": cols.copy(),
-                        "inputs": safe[rows, cols].copy(),
-                        "predicted": predicted[rows, cols].copy(),
-                        "fallback": np.asarray(med, dtype="float64")[local_cols].copy(),
-                    }
-            else:
-                repaired[rows, cols] = med[local_cols]
-        return idx, {"repaired_X": repaired}
-
-    def update_with_reward(self, reward, accepted=True):
-        """Eq. (8) second term for o_t = rp (feature repair).
-
-        The pre-patch code froze the repair head after Stage I, so the
-        reward-gated correction policy gradient never reached it.  v_hat is a
-        continuous vector here, so Lcorr is the MSE instantiation of Eq. (7):
-        a positive advantage means the repairs helped and the head takes
-        gradient steps toward its Stage-I supervised optimum, while a negative
-        advantage means they hurt and the head shrinks back toward the safe
-        median-imputation map.
-        """
-        # Read the advantage against the same baseline the selection head uses,
-        # i.e. before super() moves the running average.
-        advantage = float(reward) - float(self._reward_baseline)
-        super().update_with_reward(reward, accepted=accepted)
-        if not self._corr_cfg().repair_reward_updates:
-            return
-        if self._repair_coef is None or self._repair_replay_x is None:
-            return
-        if advantage == 0.0:
-            return
-        if self._repair_head is not None:
-            if advantage > 0:
-                self._repair_head.fit(self._repair_replay_x,self._repair_replay_y,
-                    epochs=1,lr=min(.02,self._policy_lr*abs(advantage)))
-                self._repair_reward_mix=min(1.0,self._repair_reward_mix+.02*abs(advantage))
-            else:
-                self._repair_reward_mix=max(0.0,self._repair_reward_mix-.05*abs(advantage))
-        lr = float(self._policy_lr)
-        coef = np.array(self._repair_coef, dtype="float64", copy=True)
-        intercept = np.array(self._repair_intercept, dtype="float64", copy=True)
-        x = self._repair_replay_x
-        y = self._repair_replay_y
-        if advantage > 0.0:
-            # Lcorr is exactly quadratic in (coef, intercept) and separable
-            # per column, so take a damped diagonal-Newton step.  alpha <= 1
-            # cannot overshoot; a raw lr-scaled gradient on the unstandardised
-            # replay features can, and was measured ascending Lcorr.
-            alpha = float(np.clip(lr * 50.0 * abs(advantage), 0.0, 1.0))
-            denom = np.maximum(np.mean(x * x, axis=0), 1e-12)
-            for _ in range(3):
-                residual = x * coef + intercept - y          # d Lcorr / d v_hat
-                coef -= alpha * np.mean(residual * x, axis=0) / denom
-                intercept -= alpha * float(np.mean(residual))
-            self._repair_reward_updates += 1
-        else:
-            shrink = min(0.25, lr * abs(advantage))
-            target = (self._repair_median if self._repair_median is not None
-                      else intercept)
-            coef = coef * (1.0 - shrink)
-            intercept = intercept * (1.0 - shrink) + np.asarray(target, dtype="float64") * shrink
-            self._repair_shrink_steps += 1
-        self._repair_coef = np.clip(coef, 0.0, 2.0)
-        self._repair_intercept = intercept
-        pred = x * self._repair_coef + self._repair_intercept
-        self._repair_correction_loss = float(np.mean((pred - y) ** 2))
+        mask = np.zeros_like(repaired, dtype=bool)
+        mask[rows, cols] = True
+        return idx, {"repaired_X": self._correct_cells(X_full, idx, mask)}
 
     def stats(self):
         out = super().stats()
         out["repair_correction_loss"] = self._repair_correction_loss
-        out["repair_correction_mix"] = float(self._repair_reward_mix)
         if self._repair_head is not None:
             out["repair_correction_head"] = {
-                "seed": 61, "loss": "mse", "input_dim": self._repair_head.in_dim,
+                "codec": self._codec.metadata(),
+                "seed": 61, "loss": "masked_mse_ce", "input_dim": self._repair_head.in_dim,
                 "output_dim": self._repair_head.out_dim,
+                "hidden_dims": [64, 32],
+                "w3": self._repair_head.w3.tolist(), "b3": self._repair_head.b3.tolist(),
                 "w1": self._repair_head.w1.tolist(), "b1": self._repair_head.b1.tolist(),
                 "w2": self._repair_head.w2.tolist(), "b2": self._repair_head.b2.tolist(),
             }
-        out["repair_reward_updates"] = self._repair_reward_updates
-        out["repair_shrink_steps"] = self._repair_shrink_steps
-        out["repair_categorical_columns"] = (
-            0 if not self._repair_cat_map else len(self._repair_cat_map)
-        )
-        out["correction_head_active"] = bool(
-            self._corr_cfg().repair_reward_updates
-            or self._corr_cfg().repair_categorical_ce
-        )
+        out["repair_reward_updates"] = self.correction_counts["reward_updates"]
+        out["repair_categorical_columns"] = len(self._repair_cat_support)
+        out["correction_head_active"] = self._repair_head is not None
         return out

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run a tabular ARGO noise-reward experiment with ED2/ILDE and early stop.
 
-This is a thin, auditable entry point around ``run_argo.py``.  It
+This is a thin, auditable entry point around ``run_paper_reproduction.py``.  It
 keeps the original ED2/ILDE Stage-I selector, enables sample-ID-based per-step
 noise reduction for injected data or Stage-I-estimated Movie candidates, and
 explicitly passes the Stage-III early-stop rule instead of relying on defaults
@@ -20,7 +20,7 @@ from pathlib import Path
 
 
 REPO = Path(__file__).resolve().parent
-RUNNER = REPO / "run_argo.py"
+RUNNER = REPO / "run_paper_reproduction.py"
 
 # Manifest-backed injected datasets plus Movie, whose Stage-I detector results
 # supply estimated candidates without using any clean-pair noise oracle.
@@ -48,7 +48,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--warmup-epochs", type=int, default=6)
     parser.add_argument("--stage2-steps-per-action", type=int, default=3)
     parser.add_argument("--stage3-steps", type=int, default=100)
-    parser.add_argument("--budget-ratio", type=float, default=0.05)
+    parser.add_argument("--budget-ratio", type=float, default=0.04)
     parser.add_argument("--tabular-epochs", type=int, default=40)
     parser.add_argument("--tabular-batch-size", type=int, default=256)
     parser.add_argument("--tabular-lr", type=float, default=0.001)
@@ -73,8 +73,8 @@ def main() -> int:
     args = parse_args()
     if args.lambda_noise_reduction <= 0:
         raise SystemExit("--lambda-noise-reduction must be > 0 for this script")
-    if not (0 < args.budget_ratio <= 0.05):
-        raise SystemExit("--budget-ratio must be in (0, 0.05] in this script")
+    if not (0 < args.budget_ratio <= 0.04):
+        raise SystemExit("--budget-ratio must be in (0, 0.04] in this script")
     if args.stage3_steps <= 0 or args.stage3_min_steps > args.stage3_steps:
         raise SystemExit("stage3-min-steps must be positive and no greater than stage3-steps")
     if args.stage3_probe_interval <= 0 or args.stage3_low_gain_patience <= 0:
@@ -123,6 +123,7 @@ def main() -> int:
         "--tabular-lr", str(args.tabular_lr),
         "--tabular-hidden-dims", *map(str, args.cleaning_hidden_dims),
         "--final-tabular-hidden-dims", *map(str, args.final_hidden_dims),
+        "--selector-correction-heads",
         "--correction-blend", "1.0",
         "--stage3-early-stop",
         "--stage3-early-stop-probe", "periodic_lightweight",

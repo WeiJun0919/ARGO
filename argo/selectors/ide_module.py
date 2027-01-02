@@ -59,6 +59,7 @@ class PseudoLabelPair:
     noise_type: str          # 'label_flip', 'feature_corrupt', 'outlier'
     severity: float          # noise strength (0-1 scale)
     x_clean: Optional[np.ndarray] = None  # correction target for feature repair
+    source_index: int = -1
 
 
 from argo.selectors.ed2_module import (
@@ -593,7 +594,7 @@ def build_pseudo_label_pairs(
             y_synthetic=int(y_flipped[idx]),
             noise_type="label_flip",
             severity=1.0,
-            x_clean=_dense_row(X, idx),
+            x_clean=_dense_row(X, idx), source_index=int(idx),
         ))
         pairs.append(PseudoLabelPair(
             x=_dense_row(X, idx),
@@ -601,7 +602,7 @@ def build_pseudo_label_pairs(
             y_synthetic=int(y[idx]),
             noise_type="clean",
             severity=1.0,
-            x_clean=_dense_row(X, idx),
+            x_clean=_dense_row(X, idx), source_index=int(idx),
         ))
 
     # --- Type 2: Feature corruption ---
@@ -625,7 +626,7 @@ def build_pseudo_label_pairs(
         )
 
         def corrupted_feature_row(gi):
-            return X_corrupted[gi].copy()
+            return X_corrupted[indices_feature[gi]].copy()
 
     for li, idx in enumerate(indices_feature):
         pairs.append(PseudoLabelPair(
@@ -634,7 +635,7 @@ def build_pseudo_label_pairs(
             y_synthetic=int(y[idx]),  # Label unchanged; feature is corrupted
             noise_type="feature_corrupt",
             severity=0.5,
-            x_clean=_dense_row(X, idx),
+            x_clean=_dense_row(X, idx), source_index=int(idx),
         ))
         pairs.append(PseudoLabelPair(
             x=_dense_row(X, idx),
@@ -642,7 +643,7 @@ def build_pseudo_label_pairs(
             y_synthetic=int(y[idx]),
             noise_type="clean",
             severity=0.5,
-            x_clean=_dense_row(X, idx),
+            x_clean=_dense_row(X, idx), source_index=int(idx),
         ))
 
     # --- Type 3: Outlier injection ---
@@ -666,7 +667,7 @@ def build_pseudo_label_pairs(
         )
 
         def outlier_feature_row(gi):
-            return X_outlier[gi].copy()
+            return X_outlier[indices_outlier[gi]].copy()
 
     for li, idx in enumerate(indices_outlier):
         pairs.append(PseudoLabelPair(
@@ -675,7 +676,7 @@ def build_pseudo_label_pairs(
             y_synthetic=int(y[idx]),  # Label unchanged; outlier is in features
             noise_type="outlier",
             severity=1.0,
-            x_clean=_dense_row(X, idx),
+            x_clean=_dense_row(X, idx), source_index=int(idx),
         ))
         pairs.append(PseudoLabelPair(
             x=_dense_row(X, idx),
@@ -683,7 +684,7 @@ def build_pseudo_label_pairs(
             y_synthetic=int(y[idx]),
             noise_type="clean",
             severity=1.0,
-            x_clean=_dense_row(X, idx),
+            x_clean=_dense_row(X, idx), source_index=int(idx),
         ))
 
     return pairs
@@ -1233,6 +1234,8 @@ def warmup_selector_from_stage1_cache(
     pair_loss = 1.0
     if all_pairs:
         try:
+            if hasattr(selector, "prepare_correction_evidence"):
+                selector.prepare_correction_evidence(dataset, all_pairs)
             pair_result = train_selector_on_pairs(
                 selector=selector,
                 pairs=all_pairs,
@@ -1252,6 +1255,8 @@ def warmup_selector_from_stage1_cache(
                 "final_pair_acc": float(pair_result.get("final_pair_acc", 0.0)),
             })
         except Exception as e:
+            if hasattr(selector, "_repair_head") or type(selector).__name__.endswith("RelabelSelector"):
+                raise
             if verbose:
                 print(f"  [selector warmup] failed: {e}")
 

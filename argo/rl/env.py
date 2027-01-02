@@ -46,7 +46,7 @@ class ARGOEnv:
         model,
         state_encoder,
         selectors,
-        budget_ratio=0.05,
+        budget_ratio=0.025,
         rollback_on_negative=True,
         proxy_reward_trainer=None,
         rollback_tolerance=0.003,
@@ -585,12 +585,21 @@ class ARGOEnv:
             state, lambda: self.model.score(self.dataset.X_val, self.dataset.y_val)
         )
         old_n = len(self.dataset.y_train)
+        # FIG5_BUDGET_SENSITIVITY_ZERO_BUDGET_V1
         budget = int(np.floor(len(self.dataset.y_train) * self.budget_ratio))
 
         if action_name == "noop" or budget <= 0:
             indices, modifications = np.array([], dtype=int), {}
         else:
-            indices, modifications = self.selectors[action_name].select(self.dataset, self.model, budget)
+            current = self.selectors[action_name]
+            if hasattr(current, "align_correction"):
+                current._last_correction_batch = None
+                current._explore_repair = True
+            try:
+                indices, modifications = current.select(self.dataset, self.model, budget)
+            finally:
+                if hasattr(current, "align_correction"):
+                    current._explore_repair = False
             indices = np.asarray(indices, dtype=int)
             indices, modifications = self._filter_protected_clean_indices(action_name, indices, modifications)
             if len(indices) == 0:
@@ -724,7 +733,11 @@ class ARGOEnv:
             if action_name != "noop" and action_name in self.selectors:
                 sel = self.selectors[action_name]
                 if hasattr(sel, "update_with_reward"):
-                    sel.update_with_reward(reward)
+                    if hasattr(sel, "align_correction"):
+                        sel.align_correction(indices, modifications)
+                        sel.update_with_reward(reward, accepted=not reverted)
+                    else:
+                        sel.update_with_reward(reward)
 
             if proxy_trainer is not None:
                 proxy_trainer.on_step_completed(
@@ -852,7 +865,7 @@ class ARGOEnv:
             noise_count_before = int(self._current_noise_count)
         else:
             noise_count_before = self._estimated_noise_count(self.dataset, self.model)
-        # The default per-operation budget is 5%. For a tiny dataset a
+        # The paper specifies *at most* 4% per operation.  For a tiny dataset a
         # forced minimum of one can exceed that cap, so zero budget means noop.
         budget = int(np.floor(old_n * self.budget_ratio))
 
@@ -860,7 +873,15 @@ class ARGOEnv:
             action_name = "noop"
             indices, modifications = np.array([], dtype=int), {}
         else:
-            indices, modifications = self.selectors[action_name].select(self.dataset, self.model, budget)
+            current = self.selectors[action_name]
+            if hasattr(current, "align_correction"):
+                current._last_correction_batch = None
+                current._explore_repair = True
+            try:
+                indices, modifications = current.select(self.dataset, self.model, budget)
+            finally:
+                if hasattr(current, "align_correction"):
+                    current._explore_repair = False
             indices = np.asarray(indices, dtype=int)
             indices, modifications = self._filter_protected_clean_indices(action_name, indices, modifications)
             if len(indices) == 0:
@@ -1048,7 +1069,11 @@ class ARGOEnv:
         if action_name != "noop" and action_name in self.selectors:
             selector = self.selectors[action_name]
             if hasattr(selector, "update_with_reward"):
-                selector.update_with_reward(reward)
+                if hasattr(selector, "align_correction"):
+                    selector.align_correction(indices, modifications)
+                    selector.update_with_reward(reward, accepted=not reverted)
+                else:
+                    selector.update_with_reward(reward)
 
         if exact_evaluation:
             if full_retrain_checkpoint:

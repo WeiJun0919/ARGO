@@ -17,7 +17,7 @@ class StateEncoder:
     GLOBAL_BASE_DIM = 12
     TEMPORAL_DIM = 4
 
-    def __init__(self, action_dim, history_len=5, max_steps=100):
+    def __init__(self, action_dim, history_len=5, max_steps=100, ablate_components=()):
         self.action_dim = int(action_dim)
         self.history_len = int(history_len)
         self.max_steps = max(1, int(max_steps))
@@ -30,6 +30,7 @@ class StateEncoder:
         self._last_reward = 0.0
         self._expensive_cache_key = None
         self._expensive_cache = None
+        self.ablate_components = set(ablate_components or ())
 
     @staticmethod
     def _safe_mean(values, default=0.0):
@@ -254,6 +255,14 @@ class StateEncoder:
         self._previous_snapshot = snapshot
 
         state = np.concatenate([global_state, operation_state, history_state, temporal])
+        if self.ablate_components:
+            lay = self.layout()
+            _comp_map = {'s_g': 'global', 's_o': 'operation', 's_h': 'history', 's_delta': 'temporal'}
+            for _comp in self.ablate_components:
+                _key = _comp_map.get(_comp)
+                if _key and _key in lay:
+                    _s, _e = lay[_key]
+                    state[_s:_e] = 0.0
         if len(state) != self._state_dim:
             raise RuntimeError(f"state dimension mismatch: got {len(state)}, expected {self._state_dim}")
         return self._normalise(state)

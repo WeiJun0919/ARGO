@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Local datasets, checkpoints, and experiment artifacts.
+/data/
+/datasets/
+/outputs/
+*.log
+*.pkl
+*.joblib
+*.npy
+*.npz
+*.csv

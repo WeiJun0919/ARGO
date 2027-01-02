@@ -228,10 +228,21 @@ class TabularRelabelSelector(NeuralRelabelSelector):
         idx = self._rank_with_policy(
             candidates, features[candidates], heuristic[candidates], budget,
         )
+        from .neural_selector import _correction_inputs
+        observed, evidence = y[idx], oof[idx]
+        correction_x = _correction_inputs(model_proba[idx], evidence, observed)
         new_labels = oof_pred[idx]
-        # Keep the correction tied to the independent OOF consensus; a learned
-        # transition prior cannot override the row admission gate.
         self._last_correction_batch = None
+        if len(idx) and self._corr_cfg().relabel_correction_head and self._relabel_head is not None:
+            logits, ok = self._relabel_correction_logits(observed, evidence, correction_x)
+            if ok:
+                new_labels, probabilities, gate = self._relabel_decision(logits, observed)
+                self._last_correction_batch = {
+                    "features": correction_x, "indices": idx.copy(), "changed": new_labels != observed,
+                    "observed": observed.copy(),
+                    "chosen": new_labels.copy(), "probabilities": probabilities.copy(),
+                    "gate": gate.copy(),
+                }
         self._last_tabular_profile = {
             'candidate_count': int(len(candidates)),
             'selected_count': int(len(idx)),
@@ -333,7 +344,51 @@ class TabularRepairSelector(NeuralRepairSelector):
             self._ed2_cell_scores = None
             self._ed2_source_index = None
         result["ed2_repair_cell_scores_cached"] = bool(ordered)
+        if getattr(dataset, "name", None) == "movie" and self._codec is not None:
+            from ..data.augmentation_pool import _LANGUAGE_EQUIVALENTS
+            positions = {str(name): i for i, name in enumerate(dataset.feature_names)}
+            self._codec.language_mapping = {
+                positions["language=" + code]: positions["language=" + full]
+                for code, full in _LANGUAGE_EQUIVALENTS.items()
+                if "language=" + code in positions
+                and "language=" + full in positions
+            }
+            semantic = self._movie_language_pairs(dataset)
+            if semantic is not None:
+                raw, canonical = semantic
+                self._repair_correction_loss = self._codec.fit(raw, canonical, 12)
+                self.correction_counts["trained_rows"] += len(raw)
+                result["movie_language_training_rows"] = len(raw)
+                result["movie_language_correction_loss"] = self._repair_correction_loss
         return result
+
+    @staticmethod
+    def _movie_language_pairs(dataset):
+        """Build code-to-name training pairs from encoded training features."""
+        from ..data.augmentation_pool import _LANGUAGE_EQUIVALENTS
+
+        X = np.asarray(dataset.X_train)
+        names = list(getattr(dataset, "feature_names", None) or [])
+        if len(names) != X.shape[1]:
+            return None
+        positions = {str(name): i for i, name in enumerate(names)}
+        source_dest = [(positions["language=" + code], positions["language=" + full])
+                       for code, full in _LANGUAGE_EQUIVALENTS.items()
+                       if "language=" + code in positions
+                       and "language=" + full in positions]
+        if not source_dest:
+            return None
+        source = [pair[0] for pair in source_dest]
+        rows = np.flatnonzero((X[:, source] > 0.5).any(axis=1))
+        if not len(rows):
+            return None
+        raw = X[rows].copy()
+        canonical = raw.copy()
+        for src, dst in source_dest:
+            take = raw[:, src] > 0.5
+            canonical[take, src] = 0.0
+            canonical[take, dst] = 1.0
+        return raw, canonical
 
     def _current_ed2_scores(self, dataset, repairable):
         if self._ed2_cell_scores is None or self._ed2_source_index is None:
@@ -353,6 +408,10 @@ class TabularRepairSelector(NeuralRepairSelector):
 
     def select(self, dataset, model, budget):
         metadata = getattr(dataset, "metadata", None) or {}
+        if getattr(dataset, "name", None) == "movie":
+            semantic = self._select_movie_language_repair(dataset, model, budget)
+            if semantic is not None:
+                return semantic
         if (self.annotation_block_repair
                 and metadata.get("train_error_annotations_available", False)
                 and metadata.get("feature_only_noise", False)):
@@ -404,29 +463,10 @@ class TabularRepairSelector(NeuralRepairSelector):
         selected = self._rank_with_policy(
             candidates, features[candidates], heuristic[candidates], budget,
         )
-        repaired = X[selected].copy()
-        y = np.asarray(dataset.y_train)
-        repaired_cells = 0
-        for local_row, dataset_row in enumerate(selected):
-            local_columns = np.where(flagged[dataset_row])[0]
-            for local_column in local_columns:
-                column = int(repairable[local_column])
-                clean_pool = (
-                    known
-                    & (cell_scores[:, local_column] <= float(self.ed2_clean_threshold))
-                    & np.isfinite(X[:, column])
-                    & (y == y[dataset_row])
-                )
-                if np.count_nonzero(clean_pool) < 8:
-                    clean_pool = (
-                        known
-                        & (cell_scores[:, local_column] <= float(self.ed2_clean_threshold))
-                        & np.isfinite(X[:, column])
-                    )
-                if not np.any(clean_pool):
-                    continue
-                repaired[local_row, column] = float(np.median(X[clean_pool, column]))
-                repaired_cells += 1
+        mask = np.zeros_like(X[selected], dtype=bool)
+        mask[:, repairable] = flagged[selected]
+        repaired = self._correct_cells(X, selected, mask)
+        repaired_cells = int(mask.sum())
         self._last_ed2_repair = {
             "candidate_rows": int(len(candidates)),
             "selected_rows": int(len(selected)),
@@ -435,16 +475,65 @@ class TabularRepairSelector(NeuralRepairSelector):
         }
         return selected, {"repaired_X": repaired}
 
-    def _select_annotation_block_repair(self, dataset, model, budget, metadata):
-        """Repair annotated feature-noise blocks from observed training donors.
+    def _select_movie_language_repair(self, dataset, model, budget):
+        """Nominate abbreviated languages and let the trained head repair the block.
 
-        This optional profile uses the benchmark's train-only corruption mask
-        as supervision, but never reads ``noise_reference_X_train`` or any
-        clean reference value. KNN donors are chosen using only features that
-        are uncorrupted on the target row. The action remains subject to ARGO's
-        normal validation gate and rollback.
+        The candidate signal is a schema value, not the benchmark's clean
+        reference or its injected-error mask.  All language bits are masked so
+        the correction head must predict a valid one-hot language itself.
         """
-        X = np.asarray(dataset.X_train, dtype=np.float32)
+        from ..data.augmentation_pool import _LANGUAGE_EQUIVALENTS
+
+        X = np.asarray(dataset.X_train)
+        names = list(getattr(dataset, "feature_names", None) or [])
+        if len(names) != X.shape[1]:
+            return None
+        positions = {str(name): i for i, name in enumerate(names)}
+        language = np.asarray([i for i, name in enumerate(names)
+                               if str(name).startswith("language=")], dtype=int)
+        source = [positions["language=" + code]
+                  for code, full in _LANGUAGE_EQUIVALENTS.items()
+                  if "language=" + code in positions
+                  and "language=" + full in positions]
+        if not source or not len(language):
+            return None
+        candidates = np.flatnonzero((X[:, source] > 0.5).any(axis=1))
+        if not len(candidates):
+            self._last_ed2_repair = {"mode": "movie_language_head",
+                                     "candidate_rows": 0, "selected_rows": 0,
+                                     "repaired_cells": 0}
+            return np.array([], dtype=int), {"repaired_X": X[:0].copy()}
+        try:
+            losses = np.asarray(model.losses(X, dataset.y_train), dtype=float)
+            loss_score = (losses - losses.min()) / (np.ptp(losses) + 1e-8)
+        except Exception:
+            loss_score = np.zeros(len(X), dtype=float)
+        features = np.column_stack([loss_score, np.ones(len(X)),
+                                    np.zeros(len(X)), np.ones(len(X))])
+        heuristic = 0.8 + 0.2 * loss_score
+        budget_scale = self.selection_budget_scale
+        self.selection_budget_scale = 1.0
+        try:
+            selected = self._rank_with_policy(candidates, features[candidates],
+                                              heuristic[candidates], budget)
+        finally:
+            self.selection_budget_scale = budget_scale
+        mask = np.zeros_like(X[selected], dtype=bool)
+        mask[:, language] = True
+        repaired = self._correct_cells(X, selected, mask, language)
+        changed = int((~np.isclose(X[selected][:, language],
+                                    repaired[:, language])).any(axis=1).sum())
+        self._last_ed2_repair = {
+            "mode": "movie_language_head", "candidate_rows": int(len(candidates)),
+            "selected_rows": int(len(selected)), "changed_rows": changed,
+            "repaired_cells": int(mask.sum()),
+            "uses_training_error_mask": False, "uses_clean_reference_values": False,
+        }
+        return selected, {"repaired_X": repaired}
+
+    def _select_annotation_block_repair(self, dataset, model, budget, metadata):
+        """Use training annotations as the mask, preserving known one-hot bits."""
+        X = np.asarray(dataset.X_train)
         declared = getattr(dataset, "noise_feature_mask_train", None)
         if declared is None:
             return super().select(dataset, model, budget)
@@ -469,19 +558,6 @@ class TabularRepairSelector(NeuralRepairSelector):
         language_cols = np.setdiff1d(
             np.arange(n_cols, dtype=int), np.concatenate([title_cols, numeric_cols]),
         )
-        language_training_rows = np.flatnonzero(
-            ~declared[:, language_cols].any(axis=1),
-        ) if len(language_cols) else np.array([], dtype=int)
-        if len(language_training_rows):
-            language_targets = np.argmax(
-                X[language_training_rows][:, language_cols], axis=1,
-            )
-            language_prior_counts = np.bincount(
-                language_targets, minlength=len(language_cols),
-            )
-        else:
-            language_prior_counts = np.zeros(len(language_cols), dtype=int)
-
         # ED2 is a rank signal here, not a hard gate: the fixed 0.50 threshold
         # was returning zero candidates even though training annotations marked
         # thousands of corrupted encoded cells.
@@ -516,87 +592,14 @@ class TabularRepairSelector(NeuralRepairSelector):
         selected = self._rank_with_policy(
             candidates, policy_features[candidates], heuristic[candidates], budget,
         )
-        repaired = X[selected].copy()
-        repaired_cells = title_repairs = language_repairs = other_repairs = 0
-        all_columns = np.arange(n_cols, dtype=int)
-        scale = np.nanstd(X, axis=0).astype(np.float32)
-        scale[~np.isfinite(scale) | (scale < 1e-6)] = 1.0
-
-        def nearest_donors(target_row, block_cols, k):
-            block_cols = np.asarray(block_cols, dtype=int)
-            block_cols = block_cols[(block_cols >= 0) & (block_cols < n_cols)]
-            if not len(block_cols):
-                return np.array([], dtype=int)
-            use_cols = all_columns[~declared[target_row]]
-            use_cols = use_cols[~np.isin(use_cols, block_cols)]
-            donor_ok = ~declared[:, block_cols].any(axis=1)
-            if len(use_cols):
-                donor_ok &= ~declared[:, use_cols].any(axis=1)
-            donor_ok[target_row] = False
-            donor_ids = np.flatnonzero(donor_ok)
-            if not len(donor_ids):
-                return donor_ids
-            if not len(use_cols):
-                return donor_ids[:min(k, len(donor_ids))]
-            delta = (X[donor_ids][:, use_cols] - X[target_row, use_cols]) / scale[use_cols]
-            distance = np.einsum("ij,ij->i", delta, delta)
-            take = min(int(k), len(donor_ids))
-            order = np.argpartition(distance, take - 1)[:take]
-            order = order[np.argsort(distance[order])]
-            return donor_ids[order]
-
-        for local_row, dataset_row in enumerate(selected):
-            row_bad = declared[dataset_row]
-            title_bad = bool(len(title_cols) and row_bad[title_cols].any())
-            language_bad = bool(len(language_cols) and row_bad[language_cols].any())
-
-            if title_bad:
-                # Only impute annotated cells. Replacing the full hash vector
-                # would discard up to 95 otherwise observed title features for
-                # a single corrupted cell.
-                donors = nearest_donors(dataset_row, title_cols, 15)
-                if len(donors):
-                    bad_columns = title_cols[row_bad[title_cols]]
-                    repaired[local_row, bad_columns] = np.median(
-                        X[donors][:, bad_columns], axis=0,
-                    )
-                    title_repairs += 1
-                    repaired_cells += int(len(bad_columns))
-
-            if language_bad:
-                # Language is a one-hot categorical block. Preserve any
-                # uncorrupted active category; if the active category itself
-                # is marked corrupt, infer it from the empirical prior over
-                # rows whose language block is clean. Never overwrite known
-                # cells or synthesize an invalid multi-hot vector.
-                bad_local = np.flatnonzero(row_bad[language_cols])
-                bad_columns = language_cols[bad_local]
-                clean_columns = language_cols[~row_bad[language_cols]]
-                known_active = clean_columns[X[dataset_row, clean_columns] > 0.5]
-                repaired[local_row, bad_columns] = 0.0
-                if len(known_active):
-                    # The uncorrupted active bit pins the category.
-                    pass
-                elif len(bad_local):
-                    local_prior = language_prior_counts[bad_local]
-                    chosen_column = int(bad_columns[int(np.argmax(local_prior))])
-                    repaired[local_row, chosen_column] = 1.0
-                if len(bad_columns):
-                    language_repairs += 1
-                    repaired_cells += int(len(bad_columns))
-
-            handled = np.zeros(n_cols, dtype=bool)
-            handled[title_cols] = True
-            handled[language_cols] = True
-            for column in np.flatnonzero(row_bad & ~handled):
-                donors = nearest_donors(dataset_row, [column], 15)
-                if len(donors):
-                    repaired[local_row, column] = float(np.median(X[donors, column]))
-                    other_repairs += 1
-                    repaired_cells += 1
-
+        mask = declared[selected]
+        repaired = self._correct_cells(X, selected, mask, language_cols)
+        repaired_cells = int(mask.sum())
+        title_repairs = int(mask[:, title_cols].any(axis=1).sum())
+        language_repairs = int(mask[:, language_cols].any(axis=1).sum())
+        other_repairs = int(mask[:, numeric_cols].sum())
         self._last_ed2_repair = {
-            "mode": "annotation_cellwise_domain_imputer",
+            "mode": "masked_correction_network",
             "candidate_rows": int(len(candidates)),
             "selected_rows": int(len(selected)),
             "repaired_cells": int(repaired_cells),
@@ -701,21 +704,27 @@ class TextRelabelSelector(NeuralRelabelSelector):
         )
         observed = y[idx]
         evidence = trusted[idx]
+        from .neural_selector import _correction_inputs
+        from .oof_consensus import get_oof_probabilities
+        model_p = np.asarray(model.predict_proba(dataset.X_train[idx]), dtype=float)
+        aux = get_oof_probabilities(dataset)
+        correction_x = _correction_inputs(model_p, aux[idx] if aux is not None else evidence, observed)
         corr_logits, corr_ok = (
-            self._relabel_correction_logits(observed, evidence)
+            self._relabel_correction_logits(observed, evidence, correction_x)
             if (len(idx) and self._corr_cfg().relabel_correction_head)
             else (None, False)
         )
         if corr_ok:
-            probabilities = self._softmax_rows(corr_logits)
-            new_labels = probabilities.argmax(axis=1)
+            new_labels, probabilities, gate = self._relabel_decision(corr_logits, observed)
         else:
             probabilities = evidence
             new_labels = pred[idx]
         self._last_correction_batch = {
+            "features": correction_x, "indices": idx.copy(), "changed": new_labels != observed,
             "observed": observed.copy(), "chosen": new_labels.copy(),
             "probabilities": probabilities.copy(),
-        } if len(idx) else None
+            "gate": gate.copy(),
+        } if len(idx) and corr_ok else None
         return idx, {"new_labels": new_labels}
 
 
@@ -852,21 +861,24 @@ class ImageRelabelSelector(NeuralRelabelSelector):
         )
         observed_y = y[idx]
         evidence = proba[idx]
+        from .neural_selector import _correction_inputs
+        correction_x = _correction_inputs(evidence, None, observed_y)
         corr_logits, corr_ok = (
-            self._relabel_correction_logits(observed_y, evidence)
+            self._relabel_correction_logits(observed_y, evidence, correction_x)
             if (len(idx) and self._corr_cfg().relabel_correction_head)
             else (None, False)
         )
         if corr_ok:
-            correction_proba = self._softmax_rows(corr_logits)
-            new_labels = correction_proba.argmax(axis=1)
+            new_labels, correction_proba, gate = self._relabel_decision(corr_logits, observed_y)
         else:
             correction_proba = evidence
             new_labels = pred[idx]
         self._last_correction_batch = {
+            "features": correction_x, "indices": idx.copy(), "changed": new_labels != observed_y,
             "observed": observed_y.copy(), "chosen": new_labels.copy(),
             "probabilities": correction_proba.copy(),
-        } if len(idx) else None
+            "gate": gate.copy(),
+        } if len(idx) and corr_ok else None
         return idx, {"new_labels": new_labels}
 
 

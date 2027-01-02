@@ -89,7 +89,7 @@ class ARGOTrainer:
 
         self._save_best_artifacts(self.best_dataset, reason="initial")
 
-    def warmup_selectors(self, clean_y_train=None, epochs=6, refit_downstream_model=True, use_oof=True):
+    def warmup_selectors(self, clean_y_train=None, epochs=6, refit_downstream_model=True, use_oof=True, selector_epochs=None):
         """
         Stage 1 warmup with shared ILDE/ED2 detection.
 
@@ -98,6 +98,7 @@ class ARGOTrainer:
         avoids repeating ED2, ILDE clean-sample detection, pseudo-pair building,
         and downstream model refits for remove/augment/relabel/repair.
         """
+        sel_epochs = epochs if selector_epochs is None else int(selector_epochs)
         if self.stage1_selection == "low_loss":
             return self._warmup_selectors_low_loss(epochs=epochs)
         warmed = []
@@ -139,18 +140,29 @@ class ARGOTrainer:
             if aug_pool_info is not None:
                 ilde_results["augmentation_pool"] = aug_pool_info
 
-            if epochs > 0:
+            # ``--skip-stage1-warmup`` passes selector_epochs=0.  Previously
+            # this still entered selector warmup, whose internal minimum of
+            # eight epochs meant the advertised Stage-I ablation was not an
+            # ablation at all.  Keep the shared detector result available for
+            # differential training, but do not update selector parameters.
+            if sel_epochs > 0:
                 for name, sel in warmup_items:
                     result = sel.warmup_from_stage1_cache(
                         stage1_cache,
                         self.env.dataset,
                         self.env.model,
-                        epochs=epochs,
+                        epochs=sel_epochs,
                         verbose=False,
                     )
                     warmed.append(name)
                     if result is not None:
                         ilde_results[name] = self._summarize_ilde_result_for_log(result)
+            else:
+                ilde_results["selector_warmup_ablation"] = {
+                    "enabled": True,
+                    "selector_training_epochs": 0,
+                    "detector_cache_retained_for_differential_training": True,
+                }
 
         else:
             # Backward-compatible fallback for custom selectors.

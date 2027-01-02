@@ -93,7 +93,7 @@ def parse_args():
     )
     parser.add_argument("--stage2-steps-per-action", type=int, default=3)
     parser.add_argument("--stage3-steps", type=int, default=100)
-    parser.add_argument("--budget-ratio", type=float, default=0.05)
+    parser.add_argument("--budget-ratio", type=float, default=0.04)
     parser.add_argument("--movie-aug-pool-ratio", type=float, default=0.20)
     parser.add_argument("--movie-aug-oof-threshold", type=float, default=0.65)
     parser.add_argument("--movie-aug-minority-share", type=float, default=0.65)
@@ -147,6 +147,11 @@ def parse_args():
     parser.add_argument("--stage3-min-steps", type=int, default=60)
     parser.add_argument("--best-tiebreak-val-loss", action="store_true",
                         help="Method extension: on val-accuracy ties, prefer the checkpoint with lower mean val cross-entropy. Default off preserves the paper selection rule.")
+    parser.add_argument("--ablate-state", nargs="*", default=[], choices=["s_g", "s_o", "s_h", "s_delta"])
+    parser.add_argument("--flat-policy", action="store_true", help="w/o Hierarchy (legacy rank-only): heuristic-only selectors, hierarchical PPO kept")
+    parser.add_argument("--flat-joint-policy", action="store_true", help="w/o Hierarchy (paper-faithful): heuristic-only selectors + single flat governor jointly exploring operation-instance combinations in Stage III (flat_stage3.py)")
+    parser.add_argument("--human-feedback", action="store_true", help="w/ Human: simulated human feedback via model consensus")
+    parser.add_argument("--skip-stage1-warmup", action="store_true", help="w/o Stage I: skip supervised selector warm start")
     parser.add_argument("--save-dataset-artifacts", action="store_true")
     parser.add_argument(
         "--save-final-state-artifact", action="store_true",
@@ -157,7 +162,7 @@ def parse_args():
         "--validation-only", action="store_true",
         help=(
             "Run and save using train/validation only. The sealed test split is "
-            "not scored."
+            "not scored; use this for all tuning and ablation work."
         ),
     )
     parser.add_argument(
@@ -242,6 +247,31 @@ def parse_args():
         ),
     )
     parser.add_argument(
+        "--selector-correction-heads",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Paper Sec. 3.3/4.1 dual-head fidelity. Enables (a) the Relabel "
+            "correction head pi_corr(v_hat|u) to actually produce the applied "
+            "label instead of idling, (b) Eq. (8) reward updates for the Repair "
+            "correction head, and (c) the cross-entropy branch of Eq. (7) for "
+            "categorical attributes during repair. Enabled by default for the "
+            "paper-faithful selector implementation."
+        ),
+    )
+    parser.add_argument(
+        "--no-relabel-correction-head", action="store_true",
+        help="With --selector-correction-heads: disable only the relabel head.",
+    )
+    parser.add_argument(
+        "--no-repair-reward-updates", action="store_true",
+        help="With --selector-correction-heads: disable only Eq. (8) repair updates.",
+    )
+    parser.add_argument(
+        "--no-repair-categorical-ce", action="store_true",
+        help="With --selector-correction-heads: disable only the categorical CE branch.",
+    )
+    parser.add_argument(
         "--correction-blend", type=float, default=1.0,
         help=(
             "Weight of the relabel correction-head log-prior relative to the "
@@ -262,6 +292,16 @@ def parse_args():
         type=float,
         default=0.02,
         help="Maximum allowed amount by which the Dirty baseline may fall below the paper.",
+    )
+    parser.add_argument(
+        "--baseline-only", action="store_true",
+        help="Optional diagnostic: fit the configured native downstream model on dirty data and stop.",
+    )
+    parser.add_argument(
+        "--exclude-actions",
+        nargs="*",
+        default=[],
+        help="Drop these governance actions (e.g. remove) after the dataset default set is built.",
     )
     return parser.parse_args()
 
@@ -446,9 +486,15 @@ def build_reproducibility_manifest(args, modality):
             "rollback_on_negative": args.rollback_on_negative,
             "strict_paper_protocol": args.strict_paper_protocol,
             "selector_correction_heads": {
-                "relabel_correction_head": True,
-                "repair_reward_updates": True,
-                "repair_categorical_ce": True,
+                "relabel_correction_head": (
+                    args.selector_correction_heads and not args.no_relabel_correction_head
+                ),
+                "repair_reward_updates": (
+                    args.selector_correction_heads and not args.no_repair_reward_updates
+                ),
+                "repair_categorical_ce": (
+                    args.selector_correction_heads and not args.no_repair_categorical_ce
+                ),
                 "correction_blend": args.correction_blend,
             },
         },
@@ -585,6 +631,42 @@ def main():
     dirty_validation_accuracy = None
     paper_dirty = PAPER_DIRTY_ACCURACY.get(args.dataset)
 
+    if args.baseline_only:
+        baseline_model, _ = build_downstream(args, dataset)
+        baseline_model.fit(dataset.X_train, dataset.y_train)
+        dirty_validation_accuracy = float(
+            baseline_model.score(dataset.X_val, dataset.y_val)
+        )
+        dirty_test_accuracy = (
+            None if args.validation_only
+            else float(baseline_model.score(sealed_X_test, sealed_y_test))
+        )
+        dirty_gap = (
+            dirty_test_accuracy - paper_dirty
+            if paper_dirty is not None and dirty_test_accuracy is not None else None
+        )
+        dirty_gate_passed = dirty_gap is None or dirty_gap >= -args.dirty_baseline_tolerance
+        result = {
+            "dataset": args.dataset,
+            "seed": args.seed,
+            "dataset_seed": args.seed,
+            "model_seed": effective_model_seed(args),
+            "data_audit": bundle.audit,
+            "feature_shape": list(dataset.X_train.shape),
+            "dirty_validation_accuracy": dirty_validation_accuracy,
+            "dirty_test_accuracy": dirty_test_accuracy,
+            "elapsed_seconds": time.perf_counter() - baseline_started,
+            "strict_paper_protocol": args.strict_paper_protocol,
+            "dirty_baseline_tolerance": args.dirty_baseline_tolerance,
+            "paper_dirty_gate_passed": dirty_gate_passed,
+        }
+        result["paper_reported_dirty_accuracy"] = paper_dirty
+        result["difference_from_paper_dirty_accuracy"] = dirty_gap
+        result_path = output_dir / "dirty_baseline.json"
+        with result_path.open("w", encoding="utf-8") as handle:
+            json.dump(result, handle, indent=2, ensure_ascii=False, default=str)
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return
 
     # A low Dirty baseline is diagnostic evidence, not a reason to skip ARGO:
     # the user's acceptance criterion applies to the final ARGO result.  Keep
@@ -592,9 +674,15 @@ def main():
     # any model, selector, or policy choice.
 
     correction_cfg = set_selector_correction_config(
-        relabel_correction_head=True,
-        repair_reward_updates=True,
-        repair_categorical_ce=True,
+        relabel_correction_head=(
+            args.selector_correction_heads and not args.no_relabel_correction_head
+        ),
+        repair_reward_updates=(
+            args.selector_correction_heads and not args.no_repair_reward_updates
+        ),
+        repair_categorical_ce=(
+            args.selector_correction_heads and not args.no_repair_categorical_ce
+        ),
         correction_blend=args.correction_blend,
     )
     print(f"[selector] dual-head correction config: {correction_cfg.as_dict()}")
@@ -616,11 +704,24 @@ def main():
             selectors["augment"].max_aug_pool_uses = int(
                 getattr(args, "movie_aug_max_uses", 0)
             )
+    if args.exclude_actions:
+        drop = {str(name) for name in args.exclude_actions}
+        actions = [name for name in actions if name not in drop]
+        selectors = {name: selector for name, selector in selectors.items() if name not in drop}
+        print(f"[actions] excluded={sorted(drop)} remaining={actions}", flush=True)
+    if args.flat_policy or args.flat_joint_policy:
+        for _sel in selectors.values():
+            if hasattr(_sel, "policy_rank_weight"):
+                _sel.policy_rank_weight = 0.0
+        print("[ablation] flat-policy: selector policy_rank_weight=0 (heuristic-only)", flush=True)
+    if args.flat_joint_policy:
+        print("[ablation] flat-joint-policy: Stage III uses a single flat governor over operation-instance combinations (paper Sec. 6.3.1)", flush=True)
     # Native families follow the requested current-parameter differential path.
     model, downstream_family = build_downstream(args, dataset)
     encoder = StateEncoder(
         action_dim=len(actions), history_len=5,
         max_steps=args.stage2_steps_per_action * max(1, len(actions) - 1) + args.stage3_steps,
+        ablate_components=args.ablate_state,
     )
     agent = PPOAgent(
         actions, state_encoder=encoder, device="cpu",
@@ -675,17 +776,59 @@ def main():
     stage1_cpu_started = time.process_time()
     stage1 = trainer.warmup_selectors(
         epochs=args.warmup_epochs,
+        selector_epochs=(0 if args.skip_stage1_warmup else None),
     )
     stage1_seconds = time.perf_counter() - stage1_started
     stage1_cpu_seconds = time.process_time() - stage1_cpu_started
+    # Simulated human feedback provider (w/ Human ablation)
+    _feedback_provider = None
+    if args.human_feedback:
+        from argo.governance.feedback import HumanFeedback
+        def _make_human_provider(ds, mdl):
+            def _provider(env, action_id, action_name, indices, modifications):
+                import numpy as _np
+                if action_name == 'noop' or len(indices) == 0:
+                    return HumanFeedback(action_acceptance=-0.2)
+                y_cur = _np.asarray(env.dataset.y_train)
+                probs = mdl.predict_proba(env.dataset.X_train)
+                pred = probs.argmax(axis=1)
+                conf = probs.max(axis=1)
+                accepted, rejected, corrected = [], [], {}
+                for idx in indices:
+                    idx = int(idx)
+                    if idx >= len(y_cur):
+                        accepted.append(idx); continue
+                    if action_name == 'remove':
+                        (accepted if (pred[idx] != y_cur[idx] and conf[idx] >= 0.6) else rejected).append(idx)
+                    elif action_name == 'relabel':
+                        if conf[idx] >= 0.6 and pred[idx] != y_cur[idx]:
+                            accepted.append(idx); corrected[idx] = int(pred[idx])
+                        else:
+                            rejected.append(idx)
+                    else:
+                        accepted.append(idx)
+                acc_rate = len(accepted) / max(1, len(indices))
+                return HumanFeedback(accepted_indices=accepted, rejected_indices=rejected,
+                                     corrected_labels=corrected, action_acceptance=acc_rate * 0.8)
+            return _provider
+        _feedback_provider = _make_human_provider(dataset, model)
+        print('[ablation] human-feedback: simulated via model consensus', flush=True)
     stage2_started = time.perf_counter()
     stage2_cpu_started = time.process_time()
-    stage2_logs = trainer.refine_selectors_fixed_policy(args.stage2_steps_per_action)
+    stage2_logs = trainer.refine_selectors_fixed_policy(args.stage2_steps_per_action, feedback_provider=_feedback_provider)
     stage2_seconds = time.perf_counter() - stage2_started
     stage2_cpu_seconds = time.process_time() - stage2_cpu_started
     stage3_started = time.perf_counter()
     stage3_cpu_started = time.process_time()
-    stage3_logs = trainer.joint_train(args.stage3_steps)
+    if args.flat_joint_policy:
+        from flat_stage3 import run_flat_stage3
+        stage3_logs = run_flat_stage3(
+            trainer, args.stage3_steps,
+            feedback_provider=_feedback_provider,
+            random_state=effective_model_seed(args),
+        )
+    else:
+        stage3_logs = trainer.joint_train(args.stage3_steps, feedback_provider=_feedback_provider)
     stage3_seconds = time.perf_counter() - stage3_started
     stage3_cpu_seconds = time.process_time() - stage3_cpu_started
     if args.save_final_state_artifact:
@@ -814,6 +957,7 @@ def main():
             "stage1_downstream_epoch_ratio": args.stage1_downstream_epoch_ratio,
             "lambda_noise_reduction": args.lambda_noise_reduction,
             "best_tiebreak_val_loss": args.best_tiebreak_val_loss,
+            "flat_joint_policy": args.flat_joint_policy,
             "stage2_steps_per_action": args.stage2_steps_per_action,
             "stage3_steps": args.stage3_steps,
             "per_action_budget_ratio": args.budget_ratio,
